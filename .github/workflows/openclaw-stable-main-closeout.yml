@@ -751,7 +751,8 @@ jobs:
             '{print $1 "  " asset}' \
             > "$CLOSEOUT_DIR/stable-main-closeout.json.sha256"
 
-      - name: Verify the production website downloads
+      - if: github.repository == 'openclaw/openclaw'
+        name: Verify the production website downloads
         timeout-minutes: 25
         env:
           GH_TOKEN: ${{ secrets.OPENCLAW_GH_TOKEN }}
@@ -779,7 +780,8 @@ jobs:
           done
           gh run watch "$run_id" --repo openclaw/openclaw.ai --exit-status --interval 15
 
-      - name: Attach immutable closeout evidence
+      - if: github.repository == 'openclaw/openclaw'
+        name: Attach immutable closeout evidence
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}

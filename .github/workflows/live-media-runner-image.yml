@@ -21,6 +21,7 @@ env:
 
 jobs:
   build:
+    if: github.repository == 'openclaw/openclaw'
     name: Build live media runner image
     runs-on: ${{ vars.OPENCLAW_CI_RUNNER_BACKEND == 'boat' && 'ubuntu-24.04' || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 30
