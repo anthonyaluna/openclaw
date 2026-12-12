@@ -1,36 +1,37 @@
 # Docs Guide
 
-This directory owns docs authoring, Mintlify link rules, and docs i18n policy.
+## Source Ownership
 
-## Mintlify Rules
+- Author `/clawhub/**` and standalone CLI/publishing docs in [ClawHub](https://github.com/openclaw/clawhub/tree/main/docs). `scripts/docs-sync-publish.mjs` replaces that tree. Keep OpenClaw installation, updates, verification, removal and release trust in `docs/cli/skills.md` and `docs/cli/plugins.md`.
+- `pnpm docs:check-links` accepts only declared ClawHub routes, not fragment proof. For fragments run `pnpm docs:check-links:anchors` with `OPENCLAW_DOCS_SYNC_CLAWHUB_REPO` pointing to source.
+- Release-doc/changelog edits: follow the `openclaw-changelog-update` skill.
 
-- Docs are hosted on Mintlify (`https://docs.openclaw.ai`).
-- Internal doc links in `docs/**/*.md` must stay root-relative with no `.md` or `.mdx` suffix (example: `[Config](/gateway/configuration)`).
-- Section cross-references should use anchors on root-relative paths (example: `[Hooks](/gateway/configuration-reference#hooks)`).
-- Doc headings should avoid em dashes and apostrophes because Mintlify anchor generation is brittle there.
-- README and other GitHub-rendered docs should keep absolute docs URLs so links work outside Mintlify.
-- Docs content must stay generic: no personal device names, hostnames, or local paths; use placeholders like `user@gateway-host`.
+## Local Preview
+
+- Clone `openclaw/docs` beside the checkout as `../openclaw-docs` and run `npm ci` there. Override with `--site-repo <path>` or `OPENCLAW_DOCS_SITE_REPO`. That repo owns rendering and publication. This repo owns content, navigation, redirects and parser.
+- After edits run `pnpm docs:dev -- --page <route>` for local English preview. Repeat `--page` as needed. Only `.cache/docs-preview/` changes. Options: `pnpm docs:dev --help`.
+
+## Published Link Rules
+
+- Use extensionless root paths like `[Hooks](/gateway/config-hooks#hooks)` in docs and absolute docs URLs on GitHub.
+- Preserve published IDs and named anchors, even with aliases. Pin variable headings with `<a id="stable-section-name" />`. Verify `scripts/lib/docs-markdown.mjs` IDs with `pnpm docs:check-links:anchors`.
+- Use fake hosts, paths and [credentials](/reference/secret-placeholder-conventions).
 
 ## Docs Content Rules
 
-- For docs, UI copy, and picker lists, order services/providers alphabetically unless the section is explicitly describing runtime order or auto-detection order.
-- Keep bundled plugin naming consistent with the repo-wide plugin terminology rules in the root `AGENTS.md`.
+- Runtime floor changes: update support and history in `docs/install/node-compatibility.md` and `docs/install/bun-compatibility.md`.
+- Alphabetize services/providers in docs, UI and pickers except explicit runtime or discovery order.
+- Check whole JSON/JSON5 configs with `pnpm docs:check-config-examples`. Mark partial or legacy examples `validate=false`.
+- Generate plugin references and inventory with `pnpm plugins:inventory:gen`. Commit only the `docs/docs_map.md` stub. Publishing and packaging expand `pnpm docs:list --headings`.
 
 ## Internal Docs
 
-- Long-lived private operator docs belong in `~/Projects/manager/docs/`.
-- Repo-local internal scratch/mirror docs may live under ignored `docs/internal/`.
-- Never add `docs/internal/**` pages to `docs/docs.json` navigation or link them from public docs.
-- `scripts/docs-sync-publish.mjs` excludes and prunes `docs/internal/**` from the public `openclaw/docs` publish repo if a page is force-added later.
-- Internal docs may mention repo paths, private app names, 1Password item names, and runbooks, but never include secret values.
+Keep durable operator docs private. Use ignored `docs/internal/` for scratch copies and private references, never secret values. Exclude it from public links and `docs/docs.json`. Sync excludes internal docs and instructions but publishes `docs/reference/templates/**`.
+
+## Maturity Scorecard Editing
+
+Use `claw-score`. Edit `taxonomy.yaml` and `qa/maturity-scores.yaml`, never generated pages. Run `pnpm maturity:render` then `pnpm maturity:check`. Keep `qa-evidence.json.scorecard` in Actions unless maintainers request a sanitized projection. Human overrides need a source-state PR with reasons and publishable evidence.
 
 ## Docs i18n
 
-- Foreign-language docs are not maintained in this repo. The generated publish output lives in the separate `openclaw/docs` repo (often cloned locally as `../openclaw-docs`).
-- Do not add or edit localized docs under `docs/<locale>/**` here.
-- Treat English docs in this repo plus glossary files as the source of truth.
-- Pipeline: update English docs here, update `docs/.i18n/glossary.<locale>.json` as needed, then let the publish-repo sync and `scripts/docs-i18n` run in `openclaw/docs`.
-- Before rerunning `scripts/docs-i18n`, add glossary entries for any new technical terms, page titles, or short nav labels that must stay in English or use a fixed translation.
-- `pnpm docs:check-i18n-glossary` is the guard for changed English doc titles and short internal doc labels.
-- Translation memory lives in generated `docs/.i18n/*.tm.jsonl` files in the publish repo.
-- See `docs/.i18n/README.md`.
+Update English here before sync or `scripts/docs-i18n`. Follow `docs/.i18n/README.md` and translation prompts for language, formatting and literals. Only `openclaw/docs` owns generated `docs/<locale>/**` and `docs/.i18n/*.tm.jsonl`.

@@ -1,9 +1,54 @@
+import OpenClawChatUI
 import OpenClawKit
 import SwiftUI
 import UIKit
 
+extension GatewayConnectionProblem.PresentationText {
+    var localizedString: String {
+        switch self {
+        case let .localized(key):
+            String(localized: String.LocalizationValue(key))
+        case let .localizedFormat(format, arguments):
+            String(
+                format: String(localized: String.LocalizationValue(format)),
+                locale: .current,
+                arguments: arguments.map { $0 as CVarArg })
+        case let .verbatim(value):
+            value
+        }
+    }
+}
+
+extension GatewayConnectionProblem {
+    var localizedTitle: String {
+        self.titlePresentation.localizedString
+    }
+
+    var localizedMessage: String {
+        self.messagePresentation.localizedString
+    }
+
+    var localizedActionLabel: String? {
+        self.actionLabelPresentation?.localizedString
+    }
+
+    var localizedStatusText: String {
+        switch self.kind {
+        case .pairingRequired, .pairingRoleUpgradeRequired, .pairingScopeUpgradeRequired,
+             .pairingMetadataUpgradeRequired, .protocolMismatch:
+            guard let requestId else { return self.localizedTitle }
+            return String(
+                format: String(localized: "%@ (request ID: %@)"),
+                self.localizedTitle,
+                requestId)
+        default:
+            return self.localizedTitle
+        }
+    }
+}
+
 struct GatewayProblemBanner: View {
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openURL) private var openURL
 
     let problem: GatewayConnectionProblem
     var primaryActionTitle: String?
@@ -11,63 +56,27 @@ struct GatewayProblemBanner: View {
     var onShowDetails: (() -> Void)?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: self.iconName)
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(self.tint)
-                    .frame(width: 20)
-                    .padding(.top, 2)
+        OpenClawNoticeBanner(
+            icon: self.iconName,
+            title: .verbatim(self.problem.localizedTitle),
+            message: .verbatim(self.problem.localizedMessage),
+            ownerLabel: .localized(self.ownerLabel),
+            tint: self.tint,
+            detail: self.problem.requestId.map(OpenClawNoticeDetail.requestID),
+            primaryActionTitle: self.primaryActionTitle.map(OpenClawTextValue.verbatim),
+            onPrimaryAction: self.onPrimaryAction,
+            secondaryActionTitle: self.problem.docsURL == GatewayConnectionIssue.tailscaleSetupURL
+                ? "Set up Tailscale" : "Details",
+            onSecondaryAction: self.secondaryAction)
+    }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(self.problem.title)
-                            .font(.subheadline.weight(.semibold))
-                            .multilineTextAlignment(.leading)
-                        Spacer(minLength: 0)
-                        Text(self.ownerLabel)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Text(self.problem.message)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if let requestId = self.problem.requestId {
-                        Text("Request ID: \(requestId)")
-                            .font(.system(.caption, design: .monospaced).weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
-                }
-            }
-
-            HStack(spacing: 10) {
-                if let primaryActionTitle, let onPrimaryAction {
-                    Button(primaryActionTitle, action: onPrimaryAction)
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                }
-                if let onShowDetails {
-                    Button("Details", action: onShowDetails)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
+    private var secondaryAction: (() -> Void)? {
+        if self.problem.docsURL == GatewayConnectionIssue.tailscaleSetupURL {
+            return {
+                self.openURL(GatewayConnectionIssue.tailscaleSetupURL)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(.ultraThickMaterial)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(self.colorScheme == .dark ? 0.12 : 0.07), lineWidth: 1)
-                }
-                .shadow(color: .black.opacity(self.colorScheme == .dark ? 0.18 : 0.08), radius: 18, y: 8)
-        }
+        return self.onShowDetails
     }
 
     private var iconName: String {
@@ -98,11 +107,11 @@ struct GatewayProblemBanner: View {
              .pairingRoleUpgradeRequired,
              .pairingScopeUpgradeRequired,
              .pairingMetadataUpgradeRequired:
-            .orange
+            OpenClawBrand.warn
         case .timeout, .connectionRefused, .reachabilityFailed, .websocketCancelled:
-            .yellow
+            OpenClawBrand.warn
         default:
-            .red
+            OpenClawBrand.danger
         }
     }
 
@@ -136,87 +145,132 @@ struct GatewayProblemDetailsSheet: View {
             List {
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text(self.problem.title)
-                            .font(.title3.weight(.semibold))
-                        Text(self.problem.message)
-                            .font(.body)
+                        Text(verbatim: self.problem.localizedTitle)
+                            .font(OpenClawType.title3)
+                        Text(verbatim: self.problem.localizedMessage)
+                            .font(OpenClawType.body)
                             .foregroundStyle(.secondary)
-                        Text(self.ownerSummary)
-                            .font(.footnote.weight(.semibold))
+                        Text(LocalizedStringKey(self.ownerSummary))
+                            .font(OpenClawType.footnoteSemiBold)
                             .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 4)
                 }
 
-                if let requestId = self.problem.requestId {
-                    Section("Request") {
-                        Text(verbatim: requestId)
-                            .font(.system(.body, design: .monospaced))
-                            .textSelection(.enabled)
-                        Button("Copy request ID") {
-                            UIPasteboard.general.string = requestId
-                            self.copyFeedback = "Copied request ID"
+                if self.problem.requestId != nil || self.problem.actionCommand != nil {
+                    Group {
+                        if let requestId = self.problem.requestId {
+                            Section {
+                                Text(verbatim: requestId)
+                                    .textSelection(.enabled)
+                                Button {
+                                    UIPasteboard.general.string = requestId
+                                    self.copyFeedback = "Copied request ID"
+                                } label: {
+                                    Text("Copy request ID")
+                                        .font(OpenClawType.subheadSemiBold)
+                                }
+                                .font(OpenClawType.subheadSemiBold)
+                            } header: {
+                                Text("Request")
+                                    .font(OpenClawType.captionSemiBold)
+                            }
                         }
-                    }
-                }
 
-                if let actionCommand = self.problem.actionCommand {
-                    Section("Gateway command") {
-                        Text(verbatim: actionCommand)
-                            .font(.system(.body, design: .monospaced))
-                            .textSelection(.enabled)
-                        Button("Copy command") {
-                            UIPasteboard.general.string = actionCommand
-                            self.copyFeedback = "Copied command"
+                        if let actionCommand = self.problem.actionCommand {
+                            Section {
+                                Text(verbatim: actionCommand)
+                                    .textSelection(.enabled)
+                                Button {
+                                    UIPasteboard.general.string = actionCommand
+                                    self.copyFeedback = "Copied command"
+                                } label: {
+                                    Text("Copy command")
+                                        .font(OpenClawType.subheadSemiBold)
+                                }
+                                .font(OpenClawType.subheadSemiBold)
+                            } header: {
+                                Text("Gateway command")
+                                    .font(OpenClawType.captionSemiBold)
+                            }
                         }
                     }
+                    .font(OpenClawType.mono)
                 }
 
                 if let docsURL = self.problem.docsURL {
-                    Section("Help") {
+                    Section {
                         Link(destination: docsURL) {
                             Label("Open docs", systemImage: "book")
+                                .font(OpenClawType.subheadSemiBold)
                         }
+                        .font(OpenClawType.subheadSemiBold)
                         Text(verbatim: docsURL.absoluteString)
-                            .font(.footnote)
+                            .font(OpenClawType.footnote)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
+                    } header: {
+                        Text("Help")
+                            .font(OpenClawType.captionSemiBold)
                     }
                 }
 
                 if let technicalDetails = self.problem.technicalDetails {
-                    Section("Technical details") {
+                    Section {
                         Text(verbatim: technicalDetails)
-                            .font(.system(.footnote, design: .monospaced))
+                            .font(OpenClawType.monoFootnote)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
+                    } header: {
+                        Text("Technical details")
+                            .font(OpenClawType.captionSemiBold)
                     }
                 }
 
                 if let copyFeedback {
                     Section {
-                        Text(copyFeedback)
-                            .font(.footnote)
+                        Text(verbatim: copyFeedback)
+                            .font(OpenClawType.footnote)
                             .foregroundStyle(.secondary)
                     }
                 }
             }
+            .openClawSheetHeaderEdge()
             .navigationTitle("Connection problem")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .principal) {
+                    Text("Connection problem")
+                        .font(OpenClawType.headline)
+                }
                 ToolbarItem(placement: .topBarLeading) {
                     if let primaryActionTitle, let onPrimaryAction {
-                        Button(primaryActionTitle) {
+                        Button {
                             self.dismiss()
                             onPrimaryAction()
+                        } label: {
+                            if GatewayProblemPrimaryAction.route(for: self.problem) == .openSettings {
+                                RootSidebarIcon(systemName: "gearshape")
+                                    .imageScale(.medium)
+                                    .foregroundStyle(OpenClawSidebarPalette.text)
+                            } else {
+                                Text(verbatim: primaryActionTitle)
+                                    .font(OpenClawType.subheadSemiBold)
+                            }
                         }
+                        .font(OpenClawType.subheadSemiBold)
+                        .accessibilityLabel(Text(verbatim: primaryActionTitle))
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") {
+                    Button {
                         self.dismiss()
+                    } label: {
+                        Text("Done")
+                            .font(OpenClawType.subheadSemiBold)
                     }
+                    .font(OpenClawType.subheadSemiBold)
                 }
             }
         }

@@ -1,30 +1,18 @@
-// Slack plugin module implements action threading behavior.
 import { isSingleUseReplyToMode } from "openclaw/plugin-sdk/reply-reference";
-import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/string-coerce-runtime";
-import { parseSlackTarget } from "./targets.js";
+import type { SlackActionContext } from "./action-context.js";
+import { slackContextTargetsMatch } from "./targets.js";
+
+export const SLACK_PRIVATE_ACTION_DELIVERY_RESULT = Symbol("slack.action.delivery-result");
 
 export function resolveSlackAutoThreadId(params: {
   to: string;
-  toolContext?: {
-    currentChannelId?: string;
-    currentThreadTs?: string;
-    replyToMode?: "off" | "first" | "all" | "batched";
-    hasRepliedRef?: { value: boolean };
-    sameChannelThreadRequired?: boolean;
-  };
+  toolContext?: SlackActionContext;
 }): string | undefined {
   const context = params.toolContext;
-  if (!context?.currentChannelId) {
+  if (!context?.currentChannelId && !context?.currentMessagingTarget) {
     return undefined;
   }
-  const parsedTarget = parseSlackTarget(params.to, { defaultKind: "channel" });
-  if (!parsedTarget || parsedTarget.kind !== "channel") {
-    return undefined;
-  }
-  if (
-    normalizeLowercaseStringOrEmpty(parsedTarget.id) !==
-    normalizeLowercaseStringOrEmpty(context.currentChannelId)
-  ) {
+  if (!slackContextTargetsMatch(params.to, context)) {
     return undefined;
   }
   if (!context.currentThreadTs) {
@@ -42,4 +30,24 @@ export function resolveSlackAutoThreadId(params: {
     return undefined;
   }
   return context.currentThreadTs;
+}
+
+export function resolveSlackThreadTsFromContext(
+  explicitThreadTs: string | undefined,
+  targetChannel: string,
+  context: SlackActionContext | undefined,
+  opts?: { suppressImplicitThread?: boolean },
+): string | undefined {
+  if (explicitThreadTs) {
+    return explicitThreadTs;
+  }
+  if (opts?.suppressImplicitThread) {
+    return undefined;
+  }
+  const threadTs = resolveSlackAutoThreadId({ to: targetChannel, toolContext: context });
+  if (isSingleUseReplyToMode(context?.replyToMode ?? "off") && !context?.hasRepliedRef) {
+    return undefined;
+  }
+  // Planning stays pure so failed sends cannot consume a thread before delivery.
+  return threadTs;
 }

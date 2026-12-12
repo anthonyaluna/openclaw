@@ -5,22 +5,21 @@ import {
 } from "openclaw/plugin-sdk/plugin-test-runtime";
 import { describe, expect, it } from "vitest";
 import { resolveDefaultAgentDir } from "../src/agents/agent-scope.js";
-import { isBillingErrorMessage } from "../src/agents/embedded-agent-helpers/failover-matches.js";
+import { isBillingErrorMessage } from "../src/agents/failover/classify.js";
 import { collectProviderApiKeys } from "../src/agents/live-auth-keys.js";
 import { isLiveProfileKeyModeEnabled, isLiveTestEnabled } from "../src/agents/live-test-helpers.js";
-import { resolveApiKeyForProvider } from "../src/agents/model-auth.js";
+import { resolveApiKeyForProviderCore } from "../src/agents/model-auth.js";
 import { loadConfig, type OpenClawConfig } from "../src/config/config.js";
-import {
-  DEFAULT_LIVE_IMAGE_MODELS,
-  parseCaseFilter,
-  parseCsvFilter,
-  parseProviderModelMap,
-  redactLiveApiKey,
-  resolveConfiguredLiveImageModels,
-  resolveLiveImageAuthStore,
-} from "../src/image-generation/live-test-helpers.js";
+import { DEFAULT_LIVE_IMAGE_MODELS } from "../src/image-generation/live-test-helpers.js";
+import { resolveImageGenerationModelCapabilities } from "../src/image-generation/runtime.js";
 import { isTruthyEnvValue } from "../src/infra/env.js";
 import { getShellEnvAppliedKeys } from "../src/infra/shell-env.js";
+import {
+  parseLiveCsvFilter,
+  parseProviderModelMap,
+  resolveConfiguredLiveProviderModels,
+  resolveLiveAuthStore,
+} from "../src/media-generation/live-test-helpers.js";
 import { encodePngRgba, fillPixel } from "../src/media/png-encode.js";
 import { maybeLoadShellEnvForGenerationProviders } from "../src/test-utils/generation-live-test-helpers.js";
 import { loadBundledProviderPlugin as loadBundledProviderPluginFromTestHelper } from "./helpers/media-generation/bundled-provider-builders.js";
@@ -29,8 +28,11 @@ const LIVE = isLiveTestEnabled();
 const REQUIRE_PROFILE_KEYS =
   isLiveProfileKeyModeEnabled() || isTruthyEnvValue(process.env.OPENCLAW_LIVE_REQUIRE_PROFILE_KEYS);
 const describeLive = LIVE ? describe : describe.skip;
-const providerFilter = parseCsvFilter(process.env.OPENCLAW_LIVE_IMAGE_GENERATION_PROVIDERS);
-const caseFilter = parseCaseFilter(process.env.OPENCLAW_LIVE_IMAGE_GENERATION_CASES);
+const providerFilter = parseLiveCsvFilter(process.env.OPENCLAW_LIVE_IMAGE_GENERATION_PROVIDERS, {
+  lowercase: false,
+});
+// Case labels are lowercased; provider ids retain their original casing.
+const caseFilter = parseLiveCsvFilter(process.env.OPENCLAW_LIVE_IMAGE_GENERATION_CASES);
 const envModelMap = parseProviderModelMap(process.env.OPENCLAW_LIVE_IMAGE_GENERATION_MODELS);
 const DEFAULT_LIVE_IMAGE_GENERATION_TIMEOUT_MS = 120_000;
 const LIVE_IMAGE_GENERATION_TIMEOUT_MS = resolvePositiveIntegerEnv(
@@ -42,6 +44,7 @@ type LiveProviderCase = {
   pluginId: string;
   pluginName: string;
   providerId: string;
+  defaultEditEnabled?: boolean;
 };
 
 type LiveImageCase = {
@@ -88,6 +91,12 @@ const PROVIDER_CASES: LiveProviderCase[] = [
     pluginId: "minimax",
     pluginName: "MiniMax Provider",
     providerId: "minimax",
+  },
+  {
+    pluginId: "microsoft-foundry",
+    pluginName: "Microsoft Foundry Provider",
+    providerId: "microsoft-foundry",
+    defaultEditEnabled: false,
   },
   {
     pluginId: "openai",
@@ -157,10 +166,34 @@ function resolveProviderModelForLiveTest(providerId: string, modelRef: string): 
   return modelRef.slice(0, slash) === providerId ? modelRef.slice(slash + 1) : modelRef;
 }
 
+function formatProviderFilter(filter: Set<string> | null): string {
+  return filter ? [...filter].toSorted((a, b) => a.localeCompare(b)).join(", ") : "";
+}
+
+function expectImageLiveSweepPassed(params: {
+  attempted: string[];
+  failures: string[];
+  providerFilter: Set<string> | null;
+  skipped: string[];
+}): void {
+  if (params.attempted.length === 0) {
+    expect(params.failures).toStrictEqual([]);
+    if (params.providerFilter && params.providerFilter.size > 0) {
+      throw new Error(
+        `[live:image-generation] requested provider filter produced no live attempts: ${formatProviderFilter(params.providerFilter)}; skipped=${params.skipped.join(", ") || "none"}`,
+      );
+    }
+    console.warn("[live:image-generation] no provider had usable auth; skipping assertions");
+    return;
+  }
+  expect(params.failures).toStrictEqual([]);
+}
+
 function buildLiveCases(params: {
   providerId: string;
   modelRef: string;
   editEnabled: boolean;
+  editResolution?: LiveImageCase["resolution"];
 }): LiveImageCase[] {
   const generatePrompt =
     "Create a minimal flat illustration of an orange cat face sticker on a white background.";
@@ -176,16 +209,12 @@ function buildLiveCases(params: {
     },
   ];
   if (params.editEnabled) {
-    const providerModel = resolveProviderModelForLiveTest(params.providerId, params.modelRef);
-    const useReferenceResolution = !(
-      params.providerId === "fal" && providerModel.startsWith("krea/v2/")
-    );
     cases.push({
       id: `${params.providerId}:edit`,
       providerId: params.providerId,
       modelRef: params.modelRef,
       prompt: editPrompt,
-      ...(useReferenceResolution ? { resolution: "1K" as const } : {}),
+      resolution: params.editResolution,
       inputImages: [
         {
           buffer: createEditReferencePng(),
@@ -203,7 +232,9 @@ describeLive("image generation live (provider sweep)", () => {
     "generates images for every configured image-generation variant with available auth",
     async () => {
       const cfg = withPluginsEnabled(loadConfig());
-      const configuredModels = resolveConfiguredLiveImageModels(cfg);
+      const configuredModels = resolveConfiguredLiveProviderModels(
+        cfg.agents?.defaults?.mediaModels?.image,
+      );
       const agentDir = resolveDefaultAgentDir(cfg);
       const attempted: string[] = [];
       const skipped: string[] = [];
@@ -222,26 +253,26 @@ describeLive("image generation live (provider sweep)", () => {
         }
 
         const hasLiveKeys = collectProviderApiKeys(providerCase.providerId).length > 0;
-        const authStore = resolveLiveImageAuthStore({
+        const authStore = resolveLiveAuthStore({
           requireProfileKeys: REQUIRE_PROFILE_KEYS,
           hasLiveKeys,
         });
         let authLabel;
         try {
-          const auth = await resolveApiKeyForProvider({
+          const auth = await resolveApiKeyForProviderCore({
             provider: providerCase.providerId,
             cfg,
             agentDir,
             store: authStore,
           });
-          authLabel = `${auth.source} ${redactLiveApiKey(auth.apiKey)}`;
+          authLabel = auth.source;
         } catch {
           skipped.push(`${providerCase.providerId}: no usable auth`);
           continue;
         }
 
         const { imageProviders } = await registerProviderPlugin({
-          plugin: loadBundledProviderPlugin(providerCase.pluginId),
+          plugin: await loadBundledProviderPlugin(providerCase.pluginId),
           id: providerCase.pluginId,
           name: providerCase.pluginName,
         });
@@ -251,10 +282,16 @@ describeLive("image generation live (provider sweep)", () => {
           "image provider",
         );
         const providerModel = resolveProviderModelForLiveTest(providerCase.providerId, modelRef);
+        const { edit } = resolveImageGenerationModelCapabilities(provider, providerModel);
         const liveCases = buildLiveCases({
           providerId: providerCase.providerId,
           modelRef,
-          editEnabled: provider.capabilities.edit?.enabled ?? false,
+          editEnabled: providerCase.defaultEditEnabled ?? edit.enabled,
+          editResolution:
+            edit.supportsGeometryByModel?.[providerModel] === false ||
+            (providerCase.providerId === "fal" && providerModel.startsWith("krea/v2/"))
+              ? undefined
+              : "1K",
         }).filter((entry) => (caseFilter ? caseFilter.has(entry.id.toLowerCase()) : true));
 
         for (const testCase of liveCases) {
@@ -304,13 +341,21 @@ describeLive("image generation live (provider sweep)", () => {
         `[live:image-generation] attempted=${attempted.join(", ") || "none"} skipped=${skipped.join(", ") || "none"} failures=${failures.join(" | ") || "none"} shellEnv=${getShellEnvAppliedKeys().join(", ") || "none"}`,
       );
 
-      if (attempted.length === 0) {
-        expect(failures).toStrictEqual([]);
-        console.warn("[live:image-generation] no provider had usable auth; skipping assertions");
-        return;
-      }
-      expect(failures).toStrictEqual([]);
+      expectImageLiveSweepPassed({ attempted, failures, providerFilter, skipped });
     },
     15 * 60_000,
   );
+});
+
+describe("image generation live provider filter coverage", () => {
+  it("fails filtered sweeps when no requested provider is attempted", () => {
+    expect(() =>
+      expectImageLiveSweepPassed({
+        attempted: [],
+        failures: [],
+        providerFilter: new Set(["openai"]),
+        skipped: ["openai: no usable auth"],
+      }),
+    ).toThrow(/requested provider filter produced no live attempts: openai/u);
+  });
 });

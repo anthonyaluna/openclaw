@@ -1,29 +1,18 @@
-// Qa Lab plugin module implements coverage report behavior.
-import { normalizeStringEntriesLower } from "openclaw/plugin-sdk/string-coerce-runtime";
 import {
-  buildLiveTransportCoverageLaneSummaries,
-  type LiveTransportCoverageLaneSummary,
-} from "./live-transports/shared/live-transport-scenarios.js";
-import { QA_SCENARIO_PACKS, type QaSeedScenarioWithSource } from "./scenario-catalog.js";
+  normalizeOptionalString as stringifyConfigValue,
+  normalizeStringEntriesLower,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import { shellEscape as shellQuote } from "openclaw/plugin-sdk/string-normalization-runtime";
+import { DEFAULT_QA_LIVE_PROVIDER_MODE } from "./providers/index.js";
+import { isRepoRootRelativeRef } from "./repo-path.js";
+import {
+  resolveQaScenarioRequiredProviderMode,
+  type QaSeedScenarioWithSource,
+} from "./scenario-catalog.js";
+import { readQaScorecardTaxonomyReport } from "./scorecard-taxonomy.js";
 
-type QaCoverageScenarioSummary = {
-  id: string;
-  title: string;
-  sourcePath: string;
-  theme: string;
-  surfaces: string[];
-  risk: string;
-};
-
-type QaScenarioSearchMatch = QaCoverageScenarioSummary & {
-  coverageIds: string[];
-  docsRefs: string[];
-  codeRefs: string[];
-  runtimeParityTier?: string;
-  requiredProviderMode?: string;
-  requiredProvider?: string;
-  requiredModel?: string;
-};
+type QaCoverageScenarioSummary = ReturnType<typeof summarizeScenario>;
+type QaScenarioSearchMatch = ReturnType<typeof summarizeScenarioSearchMatch>;
 
 type QaCoverageIntent = "primary" | "secondary";
 
@@ -31,100 +20,30 @@ type QaCoverageScenarioReference = QaCoverageScenarioSummary & {
   intent: QaCoverageIntent;
 };
 
-type QaCoverageFeatureSummary = {
+type QaCoverageIdSummary = {
   id: string;
   scenarios: QaCoverageScenarioReference[];
 };
 
-type QaCoverageScenarioPackSummary = {
-  id: string;
-  title: string;
-  scenarioIds: string[];
-  coverageIds: string[];
-  missingScenarioIds: string[];
-};
+type QaCoverageInventory = ReturnType<typeof buildQaCoverageInventory>;
 
-type QaCoverageInventory = {
-  scenarioCount: number;
-  coverageIdCount: number;
-  primaryCoverageIdCount: number;
-  secondaryCoverageIdCount: number;
-  features: QaCoverageFeatureSummary[];
-  overlappingCoverage: QaCoverageFeatureSummary[];
-  missingCoverage: QaCoverageScenarioSummary[];
-  byTheme: Record<string, QaCoverageFeatureSummary[]>;
-  bySurface: Record<string, QaCoverageFeatureSummary[]>;
-  scenarioPacks: QaCoverageScenarioPackSummary[];
-  liveTransportLanes: LiveTransportCoverageLaneSummary[];
-};
-
-function scenarioTheme(sourcePath: string) {
-  const parts = sourcePath.split("/");
-  return parts[2] ?? "unknown";
-}
-
-function scenarioSurfaces(scenario: QaSeedScenarioWithSource) {
-  return scenario.surfaces && scenario.surfaces.length > 0 ? scenario.surfaces : [scenario.surface];
-}
-
-function scenarioRisk(scenario: QaSeedScenarioWithSource) {
-  return scenario.risk ?? scenario.riskLevel ?? "unassigned";
-}
-
-function summarizeScenario(scenario: QaSeedScenarioWithSource): QaCoverageScenarioSummary {
+function summarizeScenario(scenario: QaSeedScenarioWithSource) {
   return {
     id: scenario.id,
     title: scenario.title,
     sourcePath: scenario.sourcePath,
-    theme: scenarioTheme(scenario.sourcePath),
-    surfaces: scenarioSurfaces(scenario),
-    risk: scenarioRisk(scenario),
+    theme: scenario.sourcePath.split("/")[2] ?? "unknown",
+    surfaces: scenario.surfaces?.length ? scenario.surfaces : [scenario.surface],
+    risk: scenario.risk ?? scenario.riskLevel ?? "unassigned",
   };
 }
 
-function normalizeSearchText(value: string) {
-  return value.toLowerCase();
-}
-
-function tokenizeScenarioSearchQuery(query: string) {
-  return normalizeStringEntriesLower(query.split(/\s+/u));
-}
-
-function scenarioSearchText(scenario: QaSeedScenarioWithSource) {
+function summarizeScenarioSearchMatch(
+  scenario: QaSeedScenarioWithSource,
+  tokens: readonly string[],
+) {
   const config = scenario.execution.config ?? {};
-  return normalizeSearchText(
-    [
-      scenario.id,
-      scenario.title,
-      scenario.sourcePath,
-      scenario.surface,
-      ...(scenario.surfaces ?? []),
-      scenario.category ?? "",
-      scenario.runtimeParityTier ?? "",
-      scenario.risk ?? "",
-      scenario.riskLevel ?? "",
-      scenario.objective,
-      ...scenario.successCriteria,
-      ...(scenario.capabilities ?? []),
-      ...(scenario.plugins ?? []),
-      ...(scenario.docsRefs ?? []),
-      ...(scenario.codeRefs ?? []),
-      ...(scenario.coverage?.primary ?? []),
-      ...(scenario.coverage?.secondary ?? []),
-      ...Object.entries(config).flatMap(([key, value]) => [
-        key,
-        typeof value === "string" ? value : "",
-      ]),
-    ].join("\n"),
-  );
-}
-
-function stringifyConfigValue(value: unknown) {
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
-function summarizeScenarioSearchMatch(scenario: QaSeedScenarioWithSource): QaScenarioSearchMatch {
-  const config = scenario.execution.config ?? {};
+  const channels = scenario.execution.channels ?? [];
   return {
     ...summarizeScenario(scenario),
     coverageIds: [
@@ -133,8 +52,16 @@ function summarizeScenarioSearchMatch(scenario: QaSeedScenarioWithSource): QaSce
     ].toSorted((left, right) => left.localeCompare(right)),
     docsRefs: [...(scenario.docsRefs ?? [])],
     codeRefs: [...(scenario.codeRefs ?? [])],
-    runtimeParityTier: scenario.runtimeParityTier,
-    requiredProviderMode: stringifyConfigValue(config.requiredProviderMode),
+    executionKind: scenario.execution.kind,
+    channel:
+      channels.find((channel) => tokens.includes(channel)) ??
+      scenario.execution.channel ??
+      channels.find((channel) => channel === "qa-channel") ??
+      channels[0],
+    ...(scenario.execution.kind !== "flow" ? { executionPath: scenario.execution.path } : {}),
+    runtimePairLane: scenario.runtimePairLane,
+    requiredChannelDriver: stringifyConfigValue(config.requiredChannelDriver),
+    requiredProviderMode: resolveQaScenarioRequiredProviderMode(scenario),
     requiredProvider: stringifyConfigValue(config.requiredProvider),
     requiredModel: stringifyConfigValue(config.requiredModel),
   };
@@ -144,169 +71,126 @@ export function findQaScenarioMatches(
   scenarios: readonly QaSeedScenarioWithSource[],
   query: string,
 ) {
-  const tokens = tokenizeScenarioSearchQuery(query);
+  const tokens = normalizeStringEntriesLower(query.split(/\s+/u));
   if (tokens.length === 0) {
     return [];
   }
   return scenarios
     .filter((scenario) => {
-      const haystack = scenarioSearchText(scenario);
-      return tokens.every((token) => haystack.includes(token));
+      const config = scenario.execution.config ?? {};
+      const haystack = [
+        scenario.id,
+        scenario.title,
+        scenario.sourcePath,
+        scenario.surface,
+        ...(scenario.surfaces ?? []),
+        scenario.category ?? "",
+        scenario.runtimePairLane ?? "",
+        scenario.risk ?? "",
+        scenario.riskLevel ?? "",
+        scenario.objective,
+        ...scenario.successCriteria,
+        ...(scenario.capabilities ?? []),
+        ...(scenario.plugins ?? []),
+        ...(scenario.execution.channels ?? []),
+        resolveQaScenarioRequiredProviderMode(scenario) ?? "",
+        ...(scenario.docsRefs ?? []),
+        ...(scenario.codeRefs ?? []),
+        ...(scenario.coverage?.primary ?? []),
+        ...(scenario.coverage?.secondary ?? []),
+        ...Object.entries(config).flatMap(([key, value]) => [
+          key,
+          typeof value === "string" ? value : "",
+        ]),
+      ]
+        .join("\n")
+        .toLowerCase();
+      return tokens.every((token) => {
+        if (haystack.includes(token)) {
+          return true;
+        }
+        const executionPathQuery = token.replaceAll("\\", "/");
+        return (
+          executionPathQuery.includes("/") &&
+          isRepoRootRelativeRef(executionPathQuery) &&
+          scenario.execution.kind !== "flow" &&
+          scenario.execution.path.toLowerCase().includes(executionPathQuery)
+        );
+      });
     })
-    .map(summarizeScenarioSearchMatch)
+    .map((scenario) => summarizeScenarioSearchMatch(scenario, tokens))
     .toSorted((left, right) => left.id.localeCompare(right.id));
 }
 
-function sortFeatures(features: readonly QaCoverageFeatureSummary[]) {
-  return features.toSorted((left, right) => left.id.localeCompare(right.id));
+function sortCoverageIds(coverageIds: readonly QaCoverageIdSummary[]) {
+  return coverageIds.toSorted((left, right) => left.id.localeCompare(right.id));
 }
 
-function buildScenarioPackSummaries(
-  scenarios: readonly QaSeedScenarioWithSource[],
-): QaCoverageScenarioPackSummary[] {
-  const scenariosById = new Map(scenarios.map((scenario) => [scenario.id, scenario]));
-  return QA_SCENARIO_PACKS.map((pack) => {
-    const coverageIds = new Set<string>();
-    const missingScenarioIds: string[] = [];
-    for (const scenarioId of pack.scenarioIds) {
-      const scenario = scenariosById.get(scenarioId);
-      if (!scenario) {
-        missingScenarioIds.push(scenarioId);
-        continue;
-      }
-      for (const coverageId of [
-        ...(scenario.coverage?.primary ?? []),
-        ...(scenario.coverage?.secondary ?? []),
-      ]) {
-        coverageIds.add(coverageId);
-      }
+function groupCoverageIds(
+  coverageIds: readonly QaCoverageIdSummary[],
+  dimension: (scenario: QaCoverageScenarioReference) => string[],
+) {
+  const groups: Record<string, QaCoverageIdSummary[]> = {};
+  for (const coverage of coverageIds) {
+    for (const key of new Set(coverage.scenarios.flatMap(dimension))) {
+      groups[key] ??= [];
+      groups[key].push({
+        ...coverage,
+        scenarios: coverage.scenarios.filter((scenario) => dimension(scenario).includes(key)),
+      });
     }
-    return {
-      id: pack.id,
-      title: pack.title,
-      scenarioIds: [...pack.scenarioIds],
-      coverageIds: [...coverageIds].toSorted(),
-      missingScenarioIds,
-    };
-  }).toSorted((left, right) => left.id.localeCompare(right.id));
+  }
+  return groups;
 }
 
-export function buildQaCoverageInventory(
-  scenarios: readonly QaSeedScenarioWithSource[],
-): QaCoverageInventory {
-  const byCoverageId = new Map<string, QaCoverageFeatureSummary>();
+export function buildQaCoverageInventory(scenarios: readonly QaSeedScenarioWithSource[]) {
+  const byCoverageId = new Map<string, QaCoverageIdSummary>();
   const primaryCoverageIds = new Set<string>();
   const secondaryCoverageIds = new Set<string>();
   const missingCoverage: QaCoverageScenarioSummary[] = [];
 
-  const addCoverage = (
-    scenario: QaSeedScenarioWithSource,
-    coverageIds: readonly string[] | undefined,
-    intent: QaCoverageIntent,
-  ) => {
-    const summary = summarizeScenario(scenario);
-    for (const coverageId of coverageIds ?? []) {
-      const feature = byCoverageId.get(coverageId) ?? {
-        id: coverageId,
-        scenarios: [],
-      };
-      feature.scenarios.push({ ...summary, intent });
-      byCoverageId.set(coverageId, feature);
-      if (intent === "primary") {
-        primaryCoverageIds.add(coverageId);
-      } else {
-        secondaryCoverageIds.add(coverageId);
-      }
-    }
-  };
-
   for (const scenario of scenarios) {
+    const summary = summarizeScenario(scenario);
     if (!scenario.coverage) {
-      missingCoverage.push(summarizeScenario(scenario));
+      missingCoverage.push(summary);
       continue;
     }
-    addCoverage(scenario, scenario.coverage.primary, "primary");
-    addCoverage(scenario, scenario.coverage.secondary, "secondary");
-  }
-
-  const features = sortFeatures([...byCoverageId.values()]);
-  const overlappingCoverage = features.filter((feature) => feature.scenarios.length > 1);
-  const byTheme: Record<string, QaCoverageFeatureSummary[]> = {};
-  const bySurface: Record<string, QaCoverageFeatureSummary[]> = {};
-
-  for (const feature of features) {
-    const themes = new Set(feature.scenarios.map((scenario) => scenario.theme));
-    for (const theme of themes) {
-      byTheme[theme] ??= [];
-      byTheme[theme].push({
-        ...feature,
-        scenarios: feature.scenarios.filter((scenario) => scenario.theme === theme),
-      });
-    }
-    const surfaces = new Set(feature.scenarios.flatMap((scenario) => scenario.surfaces));
-    for (const surface of surfaces) {
-      bySurface[surface] ??= [];
-      bySurface[surface].push({
-        ...feature,
-        scenarios: feature.scenarios.filter((scenario) => scenario.surfaces.includes(surface)),
-      });
+    for (const [intent, collected] of [
+      ["primary", primaryCoverageIds],
+      ["secondary", secondaryCoverageIds],
+    ] as const) {
+      for (const coverageId of scenario.coverage[intent] ?? []) {
+        const coverage = byCoverageId.get(coverageId) ?? { id: coverageId, scenarios: [] };
+        coverage.scenarios.push({ ...summary, intent });
+        byCoverageId.set(coverageId, coverage);
+        collected.add(coverageId);
+      }
     }
   }
+
+  const coverageIds = sortCoverageIds([...byCoverageId.values()]);
+  const overlappingCoverage = coverageIds.filter((coverage) => coverage.scenarios.length > 1);
 
   return {
     scenarioCount: scenarios.length,
-    coverageIdCount: features.length,
+    coverageIdCount: coverageIds.length,
     primaryCoverageIdCount: primaryCoverageIds.size,
     secondaryCoverageIdCount: secondaryCoverageIds.size,
-    features,
+    coverageIds,
     overlappingCoverage,
     missingCoverage,
-    byTheme,
-    bySurface,
-    scenarioPacks: buildScenarioPackSummaries(scenarios),
-    liveTransportLanes: buildLiveTransportCoverageLaneSummaries(),
+    byTheme: groupCoverageIds(coverageIds, (scenario) => [scenario.theme]),
+    bySurface: groupCoverageIds(coverageIds, (scenario) => scenario.surfaces),
+    scorecardTaxonomy: readQaScorecardTaxonomyReport(scenarios),
   };
 }
 
-function pushFeatureLines(lines: string[], features: readonly QaCoverageFeatureSummary[]) {
-  for (const feature of sortFeatures(features)) {
-    const scenarios = feature.scenarios
+function pushCoverageIdLines(lines: string[], coverageIds: readonly QaCoverageIdSummary[]) {
+  for (const coverage of sortCoverageIds(coverageIds)) {
+    const scenarios = coverage.scenarios
       .map((scenario) => `${scenario.intent}: ${scenario.id} (${scenario.sourcePath})`)
       .join(", ");
-    lines.push(`- ${feature.id}: ${scenarios}`);
-  }
-}
-
-function pushLiveTransportLines(
-  lines: string[],
-  lanes: readonly LiveTransportCoverageLaneSummary[],
-) {
-  for (const lane of lanes) {
-    const members = lane.members
-      .map((member) =>
-        member.scenarioId
-          ? `${member.standardId}: ${member.scenarioId}`
-          : `${member.standardId}: always-on`,
-      )
-      .join(", ");
-    const missing =
-      lane.baselineMissingStandardScenarioIds.length > 0
-        ? lane.baselineMissingStandardScenarioIds.join(", ")
-        : "none";
-    lines.push(
-      `- ${lane.transportId} (${lane.commandName}): ${members}; missing baseline: ${missing}`,
-    );
-  }
-}
-
-function pushScenarioPackLines(lines: string[], packs: readonly QaCoverageScenarioPackSummary[]) {
-  for (const pack of packs) {
-    const missing =
-      pack.missingScenarioIds.length > 0 ? pack.missingScenarioIds.join(", ") : "none";
-    lines.push(
-      `- ${pack.id} (${pack.title}): ${pack.scenarioIds.length} scenarios; coverage: ${pack.coverageIds.join(", ")}; missing scenarios: ${missing}`,
-    );
-    lines.push(`  - scenarios: ${pack.scenarioIds.join(", ")}`);
+    lines.push(`- ${coverage.id}: ${scenarios}`);
   }
 }
 
@@ -315,7 +199,7 @@ export function renderQaCoverageMarkdownReport(inventory: QaCoverageInventory): 
     "# QA Coverage Inventory",
     "",
     `- Scenarios: ${inventory.scenarioCount}`,
-    `- Coverage IDs: ${inventory.coverageIdCount}`,
+    `- Taxonomy coverage IDs: ${inventory.coverageIdCount}`,
     `- Primary coverage IDs: ${inventory.primaryCoverageIdCount}`,
     `- Secondary coverage IDs: ${inventory.secondaryCoverageIdCount}`,
     `- Overlapping coverage IDs: ${inventory.overlappingCoverage.length}`,
@@ -323,35 +207,83 @@ export function renderQaCoverageMarkdownReport(inventory: QaCoverageInventory): 
     "",
   ];
 
-  if (inventory.scenarioPacks.length > 0) {
-    lines.push("## Scenario Packs", "");
-    pushScenarioPackLines(lines, inventory.scenarioPacks);
+  for (const [title, groups] of [
+    ["Theme", inventory.byTheme],
+    ["Surface", inventory.bySurface],
+  ] as const) {
+    lines.push(`## By ${title}`, "");
+    for (const key of Object.keys(groups).toSorted()) {
+      lines.push(`### ${key}`, "");
+      pushCoverageIdLines(lines, groups[key] ?? []);
+      lines.push("");
+    }
+  }
+
+  const report = inventory.scorecardTaxonomy;
+  lines.push("## Scorecard Taxonomy", "");
+  lines.push(`- Taxonomy: ${report.taxonomyPath ?? "missing"}`);
+  lines.push(`- Categories: ${report.categoryCount}`);
+  lines.push(`- Profiles: ${report.profileCount}`);
+  lines.push(
+    `- Inventoried taxonomy categories: ${report.inventoriedCategoryCount}/${report.requiredCategoryCount} (${report.categoryInventoryPercent}%)`,
+  );
+  lines.push(
+    `- Inventoried taxonomy coverage IDs: ${report.inventoriedCoverageIdCount}/${report.requiredCoverageIdCount} (${report.coverageIdInventoryPercent}%)`,
+  );
+  lines.push(`- Inventory refs: ${report.inventoryRefCount}`);
+  lines.push(`- Scenario coverage IDs: ${report.scenarioCoverageIdCount}`);
+  lines.push(`- Unknown scenario coverage IDs: ${report.unknownCoverageIdCount}`);
+  lines.push(`- Validation warnings: ${report.validationIssueCount}`, "");
+
+  if (report.profiles.length > 0) {
+    lines.push("### Profiles", "");
+    for (const profile of report.profiles) {
+      const categories = profile.categoryIds.length > 0 ? profile.categoryIds.join(", ") : "none";
+      lines.push(`- ${profile.id}: ${profile.categoryIds.length} categories; ${categories}`);
+    }
     lines.push("");
   }
 
-  lines.push("## By Theme", "");
-  for (const theme of Object.keys(inventory.byTheme).toSorted()) {
-    lines.push(`### ${theme}`, "");
-    pushFeatureLines(lines, inventory.byTheme[theme] ?? []);
+  if (report.categories.length > 0) {
+    lines.push("### Category Inventory", "");
+    for (const category of report.categories) {
+      const coverageIds =
+        category.coverageIds.length > 0 ? category.coverageIds.join(", ") : "none";
+      const inventoryRefs =
+        category.inventoryRefs.length > 0
+          ? category.inventoryRefs
+              .map((ref) => {
+                const target = ref.path ?? (ref.scenarioRefs.join("|") || "discovered");
+                return `${ref.role}:${ref.kind}:${target} (${ref.coverageId})`;
+              })
+              .join(", ")
+          : "none";
+      const profiles = category.profiles.length > 0 ? category.profiles.join(", ") : "none";
+      lines.push(
+        `- ${category.id} (${category.taxonomySurfaceId} / ${category.taxonomyCategoryName}; ${category.inventoryStatus}): profiles: ${profiles}; coverage IDs: ${coverageIds}; inventory refs: ${inventoryRefs}`,
+      );
+    }
     lines.push("");
   }
 
-  lines.push("## By Surface", "");
-  for (const surface of Object.keys(inventory.bySurface).toSorted()) {
-    lines.push(`### ${surface}`, "");
-    pushFeatureLines(lines, inventory.bySurface[surface] ?? []);
+  if (report.validationIssues.length > 0) {
+    lines.push("### Validation Warnings", "");
+    for (const issue of report.validationIssues) {
+      const category = issue.categoryId ? `${issue.categoryId}: ` : "";
+      lines.push(`- ${issue.code}: ${category}${issue.message}`);
+    }
     lines.push("");
   }
 
-  if (inventory.liveTransportLanes.length > 0) {
-    lines.push("## Live Transport Lanes", "");
-    pushLiveTransportLines(lines, inventory.liveTransportLanes);
+  if (report.unknownCoverageIds.length > 0) {
+    lines.push("### Unknown Scenario Coverage IDs", "");
+    lines.push(report.unknownCoverageIds.join(", "));
     lines.push("");
   }
 
   if (inventory.overlappingCoverage.length > 0) {
     lines.push("## Overlap", "");
-    pushFeatureLines(lines, inventory.overlappingCoverage);
+    pushCoverageIdLines(lines, inventory.overlappingCoverage);
     lines.push("");
   }
 
@@ -368,21 +300,51 @@ export function renderQaCoverageMarkdownReport(inventory: QaCoverageInventory): 
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-function formatOptionalScenarioMetadata(match: QaScenarioSearchMatch) {
-  const metadata = [
-    match.runtimeParityTier ? `runtimeParityTier=${match.runtimeParityTier}` : "",
-    match.requiredProviderMode ? `providerMode=${match.requiredProviderMode}` : "",
-    match.requiredProvider ? `provider=${match.requiredProvider}` : "",
-    match.requiredModel ? `model=${match.requiredModel}` : "",
-  ].filter(Boolean);
-  return metadata.length > 0 ? metadata.join("; ") : "none";
+function formatSuiteCommand(matches: readonly QaScenarioSearchMatch[]) {
+  const scenarioArgs = matches.map((match) => `--scenario ${match.id}`).join(" ");
+  const { channel, requiredChannelDriver, requiredProviderMode } = matches[0]!;
+  const channelArg = channel && channel !== "qa-channel" ? ` --channel ${channel}` : "";
+  const driverArg = requiredChannelDriver
+    ? ` --channel-driver ${shellQuote(requiredChannelDriver)}`
+    : channelArg
+      ? " --channel-driver live"
+      : "";
+  const providerModeArg =
+    requiredProviderMode && requiredProviderMode !== DEFAULT_QA_LIVE_PROVIDER_MODE
+      ? ` --provider-mode ${requiredProviderMode}`
+      : "";
+  return `pnpm openclaw qa suite${driverArg}${channelArg}${providerModeArg} ${scenarioArgs}`;
 }
 
 export function renderQaScenarioMatchesMarkdownReport(params: {
   query: string;
   matches: readonly QaScenarioSearchMatch[];
 }) {
-  const scenarioArgs = params.matches.map((match) => `--scenario ${match.id}`).join(" ");
+  const groups = new Map<string, QaScenarioSearchMatch[]>();
+  for (const match of params.matches) {
+    const key = JSON.stringify([
+      match.executionKind,
+      match.channel,
+      match.requiredChannelDriver,
+      match.requiredProviderMode ?? DEFAULT_QA_LIVE_PROVIDER_MODE,
+    ]);
+    const group = groups.get(key) ?? [];
+    group.push(match);
+    groups.set(key, group);
+  }
+  const executionOrder: QaScenarioSearchMatch["executionKind"][] = [
+    "flow",
+    "script",
+    "vitest",
+    "playwright",
+  ];
+  const commandGroups = [...groups.values()]
+    .toSorted(
+      (left, right) =>
+        executionOrder.indexOf(left[0]!.executionKind) -
+        executionOrder.indexOf(right[0]!.executionKind),
+    )
+    .map((group) => ({ executionKind: group[0]!.executionKind, matches: group }));
   const lines = [
     "# QA Scenario Matches",
     "",
@@ -390,8 +352,16 @@ export function renderQaScenarioMatchesMarkdownReport(params: {
     `- Matches: ${params.matches.length}`,
   ];
 
-  if (scenarioArgs) {
-    lines.push(`- Suite command: \`pnpm openclaw qa suite ${scenarioArgs}\``);
+  if (commandGroups.length === 1) {
+    const group = commandGroups[0];
+    if (group) {
+      lines.push(`- Suite command: \`${formatSuiteCommand(group.matches)}\``);
+    }
+  } else if (commandGroups.length > 1) {
+    lines.push("- Suite commands:");
+    for (const group of commandGroups) {
+      lines.push(`  - ${group.executionKind}: \`${formatSuiteCommand(group.matches)}\``);
+    }
   }
   lines.push("");
 
@@ -404,8 +374,19 @@ export function renderQaScenarioMatchesMarkdownReport(params: {
     lines.push(`- ${match.id}: ${match.title}`);
     lines.push(`  - source: ${match.sourcePath}`);
     lines.push(`  - surface: ${match.surfaces.join(", ")}`);
-    lines.push(`  - coverage: ${match.coverageIds.join(", ") || "none"}`);
-    lines.push(`  - live requirements: ${formatOptionalScenarioMetadata(match)}`);
+    lines.push(
+      match.executionKind === "flow"
+        ? "  - execution: flow"
+        : `  - execution: ${match.executionKind} ${match.executionPath ?? "missing"}`,
+    );
+    lines.push(`  - coverage IDs: ${match.coverageIds.join(", ") || "none"}`);
+    const metadata = [
+      match.runtimePairLane ? `runtimePairLane=${match.runtimePairLane}` : "",
+      match.requiredProviderMode ? `providerMode=${match.requiredProviderMode}` : "",
+      match.requiredProvider ? `provider=${match.requiredProvider}` : "",
+      match.requiredModel ? `model=${match.requiredModel}` : "",
+    ].filter(Boolean);
+    lines.push(`  - live requirements: ${metadata.length > 0 ? metadata.join("; ") : "none"}`);
     if (match.codeRefs.length > 0) {
       lines.push(`  - code refs: ${match.codeRefs.join(", ")}`);
     }

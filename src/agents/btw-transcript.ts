@@ -1,19 +1,40 @@
 /**
  * Reads prior session transcript context for `/btw` side-question handoffs.
  */
-import { readFile } from "node:fs/promises";
 import {
-  resolveSessionFilePath,
+  resolveSessionFilePathCore,
   resolveSessionFilePathOptions,
   type SessionEntry as StoredSessionEntry,
 } from "../config/sessions.js";
+import { parseSqliteSessionFileMarker } from "../config/sessions/legacy-sqlite-marker.js";
+import { loadTranscriptEvents } from "../config/sessions/session-accessor.js";
+import {
+  readSessionEntryInWorker,
+  readSessionEntrySummariesInWorker,
+} from "../config/sessions/session-entry-read-runtime.js";
+import { withSessionTranscriptHydrationCaller } from "../config/sessions/session-transcript-hydration-caller.js";
+import {
+  scanSessionTranscriptTree,
+  type SessionTranscriptTree,
+} from "../config/sessions/transcript-tree.js";
 import { diagnosticLogger as diag } from "../logging/diagnostic.js";
+import { resolvePreferredSessionKeyForSessionIdMatches } from "../sessions/session-id-resolution.js";
 import {
   buildSessionContext,
   migrateSessionEntries,
-  parseSessionEntries,
+  type FileEntry,
   type SessionEntry as AgentSessionEntry,
 } from "./sessions/session-manager.js";
+
+export function normalizeBtwContentBlocks(content: unknown): unknown[] | undefined {
+  if (Array.isArray(content)) {
+    return content;
+  }
+  if (content && typeof content === "object") {
+    return [content];
+  }
+  return undefined;
+}
 
 /** Resolves the persisted transcript file for a BTW session handoff. */
 export function resolveBtwSessionTranscriptPath(params: {
@@ -28,7 +49,7 @@ export function resolveBtwSessionTranscriptPath(params: {
       agentId,
       storePath: params.storePath,
     });
-    return resolveSessionFilePath(params.sessionId, params.sessionEntry, pathOpts);
+    return resolveSessionFilePathCore(params.sessionId, params.sessionEntry, pathOpts);
   } catch (error) {
     diag.debug(
       `resolveSessionTranscriptPath failed: sessionId=${params.sessionId} err=${String(error)}`,
@@ -44,35 +65,17 @@ function readSessionEntryId(entry: AgentSessionEntry): string | undefined {
   return typeof id === "string" && id.trim().length > 0 ? id : undefined;
 }
 
-function readSessionEntryParentId(entry: AgentSessionEntry): string | null | undefined {
-  const parentId = (entry as { parentId?: unknown }).parentId;
-  if (parentId === null) {
-    return null;
-  }
-  return typeof parentId === "string" && parentId.trim().length > 0 ? parentId : undefined;
-}
-
-// Parent links mark fork-aware transcripts. Without them, the flat session
-// context builder preserves the legacy append-only transcript behavior.
-function hasParentLinkedEntries(entries: AgentSessionEntry[]): boolean {
-  return entries.some((entry) => Boolean(readSessionEntryId(entry) && "parentId" in entry));
-}
-
 // Reconstructs the selected branch from leaf to root. Missing links or cycles
 // mean the snapshot cannot be trusted, so callers fall back to a safe branch.
 function buildSessionBranchEntries(
-  entries: AgentSessionEntry[],
-  leafId: string | undefined,
+  tree: SessionTranscriptTree<AgentSessionEntry>,
+  leafId: string | null | undefined,
 ): AgentSessionEntry[] | undefined {
+  if (leafId === null) {
+    return [];
+  }
   if (!leafId) {
     return undefined;
-  }
-  const byId = new Map<string, AgentSessionEntry>();
-  for (const entry of entries) {
-    const id = readSessionEntryId(entry);
-    if (id) {
-      byId.set(id, entry);
-    }
   }
   const branch: AgentSessionEntry[] = [];
   const seen = new Set<string>();
@@ -82,24 +85,20 @@ function buildSessionBranchEntries(
       return undefined;
     }
     seen.add(currentId);
-    const entry = byId.get(currentId);
-    if (!entry) {
+    const node = tree.byId.get(currentId);
+    if (!node) {
       return undefined;
     }
-    branch.push(entry);
-    currentId = readSessionEntryParentId(entry) ?? undefined;
+    if ((node.entry as { type?: unknown }).type !== "leaf") {
+      branch.push(
+        node.entry.parentId === node.parentId
+          ? node.entry
+          : ({ ...node.entry, parentId: node.parentId } as AgentSessionEntry),
+      );
+    }
+    currentId = node.parentId ?? undefined;
   }
   return branch.toReversed();
-}
-
-function readDefaultLeafId(entries: AgentSessionEntry[]): string | undefined {
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const id = readSessionEntryId(entries[index]);
-    if (id) {
-      return id;
-    }
-  }
-  return undefined;
 }
 
 function isTrailingUserMessage(entry: AgentSessionEntry | undefined): boolean {
@@ -117,38 +116,102 @@ function isTrailingUserMessage(entry: AgentSessionEntry | undefined): boolean {
  * messages.
  */
 export async function readBtwTranscriptMessages(params: {
+  agentId?: string;
   sessionFile: string;
   sessionId: string;
+  sessionKey?: string;
+  storePath?: string;
   snapshotLeafId?: string | null;
 }): Promise<unknown[]> {
   try {
-    const entries = parseSessionEntries(await readFile(params.sessionFile, "utf-8"));
+    const marker = parseSqliteSessionFileMarker(params.sessionFile);
+    const completeTarget = Boolean(
+      params.agentId?.trim() &&
+      params.sessionId.trim() &&
+      params.sessionKey?.trim() &&
+      params.storePath?.trim(),
+    );
+    const agentId = completeTarget ? params.agentId : (params.agentId ?? marker?.agentId);
+    const sessionId = completeTarget ? params.sessionId : (marker?.sessionId ?? params.sessionId);
+    const storePath = completeTarget ? params.storePath : (params.storePath ?? marker?.storePath);
+    const markerMatches =
+      marker && !completeTarget
+        ? (
+            await readSessionEntrySummariesInWorker({
+              agentId: marker.agentId,
+              storePath: marker.storePath,
+              sessionId: marker.sessionId,
+              fields: [],
+            })
+          ).filter(({ entry }) => entry.sessionId === marker.sessionId)
+        : [];
+    const suppliedEntry =
+      marker && params.sessionKey && !completeTarget
+        ? await readSessionEntryInWorker({
+            agentId: marker.agentId,
+            sessionKey: params.sessionKey,
+            storePath: marker.storePath,
+          })
+        : undefined;
+    if (
+      marker &&
+      !completeTarget &&
+      params.sessionKey &&
+      ((suppliedEntry && suppliedEntry.sessionId !== marker.sessionId) ||
+        (!suppliedEntry && markerMatches.length > 0))
+    ) {
+      return [];
+    }
+    const sessionKey = completeTarget
+      ? params.sessionKey
+      : marker
+        ? suppliedEntry?.sessionId === marker.sessionId
+          ? params.sessionKey
+          : (resolvePreferredSessionKeyForSessionIdMatches(
+              markerMatches.map(({ sessionKey: mappedKey, entry }) => [mappedKey, entry]),
+              marker.sessionId,
+            ) ?? (markerMatches.length === 0 ? params.sessionKey : undefined))
+        : params.sessionKey;
+    if (!sessionKey || !storePath) {
+      return [];
+    }
+    const entries = (await withSessionTranscriptHydrationCaller("btw", () =>
+      loadTranscriptEvents({
+        agentId,
+        sessionId,
+        sessionKey,
+        storePath,
+      }),
+    )) as FileEntry[];
     migrateSessionEntries(entries);
     const sessionEntries = entries.filter(
       (entry): entry is AgentSessionEntry => entry.type !== "session",
     );
-    if (!hasParentLinkedEntries(sessionEntries)) {
+    const tree = scanSessionTranscriptTree(sessionEntries);
+    if (!tree.hasLeafUpdate) {
       return buildSessionContext(sessionEntries).messages;
     }
 
-    let branchEntries = params.snapshotLeafId
-      ? buildSessionBranchEntries(sessionEntries, params.snapshotLeafId)
+    const hasSnapshotLeaf = params.snapshotLeafId !== undefined;
+    let branchEntries = hasSnapshotLeaf
+      ? buildSessionBranchEntries(tree, params.snapshotLeafId)
       : undefined;
-    if (params.snapshotLeafId && !branchEntries) {
+    if (hasSnapshotLeaf && branchEntries === undefined) {
       diag.debug(
-        `btw snapshot leaf unavailable: sessionId=${params.sessionId} leaf=${params.snapshotLeafId}`,
+        `btw snapshot leaf unavailable: sessionId=${sessionId} leaf=${params.snapshotLeafId}`,
       );
     }
-    branchEntries ??= buildSessionBranchEntries(sessionEntries, readDefaultLeafId(sessionEntries));
-    if (!params.snapshotLeafId && isTrailingUserMessage(branchEntries?.at(-1))) {
+    branchEntries ??= buildSessionBranchEntries(tree, tree.leafId);
+    if (!hasSnapshotLeaf && isTrailingUserMessage(branchEntries?.at(-1))) {
       // Auto-selecting the newest branch must not include the current user turn
       // that triggered BTW handoff; the subagent should continue from its parent.
-      const parentId = readSessionEntryParentId(branchEntries!.at(-1)!);
-      branchEntries = parentId ? (buildSessionBranchEntries(sessionEntries, parentId) ?? []) : [];
+      const trailingId = readSessionEntryId(branchEntries!.at(-1)!);
+      const parentId = trailingId ? tree.byId.get(trailingId)?.parentId : null;
+      branchEntries = parentId ? (buildSessionBranchEntries(tree, parentId) ?? []) : [];
     }
-    const sessionContext = buildSessionContext(branchEntries ?? sessionEntries);
-    return Array.isArray(sessionContext.messages) ? sessionContext.messages : [];
+    return buildSessionContext(branchEntries ?? sessionEntries).messages;
   } catch {
+    // Transcript context is optional; the caller uses the live prompt or reports no active context.
     return [];
   }
 }

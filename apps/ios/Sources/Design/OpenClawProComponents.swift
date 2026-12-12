@@ -1,71 +1,52 @@
+import OpenClawChatUI
 import SwiftUI
 
 enum OpenClawProMetric {
-    static let pagePadding: CGFloat = 20
-    static let cardRadius: CGFloat = 14
+    static let pagePadding: CGFloat = 16
+    static let cardRadius: CGFloat = 16
     static let controlRadius: CGFloat = 12
+    static let compactControlSize: CGFloat = 36
+    // periphery:ignore - DESIGN.md specifies this shared inset for clearance above persistent navigation.
     static let bottomScrollInset: CGFloat = 96
-    static let heroRadius: CGFloat = 22
 }
 
-struct OpenClawProBackground: View {
-    @Environment(\.colorScheme) private var colorScheme
+enum OpenClawRadius {
+    static let xs: CGFloat = 8
+}
 
-    var body: some View {
-        LinearGradient(
-            colors: OpenClawBrand.canvasColors(for: self.colorScheme),
-            startPoint: .top,
-            endPoint: .bottom)
-            .ignoresSafeArea()
-            .overlay(alignment: .top) {
-                if self.colorScheme == .light {
-                    LinearGradient(
-                        colors: [
-                            OpenClawBrand.accent.opacity(0.05),
-                            .clear,
-                        ],
-                        startPoint: .topTrailing,
-                        endPoint: .bottomLeading)
-                        .frame(height: 260)
-                        .ignoresSafeArea()
-                }
-            }
+enum OpenClawTextValue: ExpressibleByStringLiteral {
+    case localized(LocalizedStringKey)
+    case verbatim(String)
+
+    init(stringLiteral value: String) {
+        self = .localized(LocalizedStringKey(value))
+    }
+
+    static func localized(_ value: String) -> Self {
+        .localized(LocalizedStringKey(value))
+    }
+
+    var text: Text {
+        switch self {
+        case let .localized(key):
+            Text(key)
+        case let .verbatim(value):
+            Text(verbatim: value)
+        }
     }
 }
 
-struct ProSectionHeader: View {
-    let title: String
-    var actionTitle: String?
-    var action: (() -> Void)?
-    var uppercase = true
-
+struct OpenClawProBackground: View {
     var body: some View {
-        HStack {
-            Text(self.title)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
-                .textCase(self.uppercase ? .uppercase : nil)
-            Spacer()
-            if let actionTitle {
-                if let action {
-                    Button(actionTitle, action: action)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(OpenClawBrand.accent)
-                } else {
-                    Text(actionTitle)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        .padding(.horizontal, OpenClawProMetric.pagePadding)
+        OpenClawBrand.canvas
+            .ignoresSafeArea()
     }
 }
 
 struct ProCard<Content: View>: View {
     var tint: Color?
     var isProminent: Bool = false
-    var padding: CGFloat = 14
+    var padding: CGFloat = 12
     var radius: CGFloat = OpenClawProMetric.cardRadius
     @ViewBuilder var content: Content
 
@@ -80,157 +61,80 @@ struct ProCard<Content: View>: View {
     }
 }
 
-private struct ProPanelBackground: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let radius: CGFloat
-    let tint: Color?
-    let isProminent: Bool
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: self.radius, style: .continuous)
-        shape
-            .fill(self.fill)
-            .overlay {
-                ProPanelTexture()
-                    .opacity(self.colorScheme == .dark ? 0.22 : 0.08)
-                    .clipShape(shape)
-            }
-            .overlay {
-                shape.strokeBorder(self.borderStyle, lineWidth: 1)
-            }
-            .overlay {
-                shape
-                    .strokeBorder(Color.black.opacity(self.colorScheme == .dark ? 0.40 : 0.055), lineWidth: 0.7)
-                    .padding(1)
-            }
-            .overlay(alignment: .top) {
-                shape
-                    .strokeBorder(Color.white.opacity(self.colorScheme == .dark ? 0.07 : 0.36), lineWidth: 0.7)
-                    .mask(alignment: .top) {
-                        Rectangle().frame(height: 28)
-                    }
-            }
-    }
-
-    private var fill: AnyShapeStyle {
-        if self.colorScheme == .dark {
-            let base = self.isProminent
-                ? Color(red: 15 / 255, green: 17 / 255, blue: 19 / 255)
-                : Color(red: 10 / 255, green: 12 / 255, blue: 14 / 255)
-            return AnyShapeStyle(base)
-        }
-
-        let gradient = LinearGradient(
-            colors: [
-                Color.white.opacity(0.98),
-                (self.tint ?? Color.white).opacity(self.tint == nil ? 0.92 : 0.12),
-                Color(red: 246 / 255, green: 247 / 255, blue: 249 / 255),
-            ],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing)
-        return AnyShapeStyle(gradient)
-    }
-
-    private var borderStyle: AnyShapeStyle {
-        if self.colorScheme == .dark {
-            return AnyShapeStyle(Color.white.opacity(self.isProminent ? 0.15 : 0.11))
-        }
-
-        let gradient = LinearGradient(
-            colors: [
-                Color.white.opacity(0.72),
-                (self.tint ?? OpenClawBrand.accent).opacity(0.10),
-                Color.black.opacity(0.08),
-            ],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing)
-        return AnyShapeStyle(gradient)
-    }
-}
-
-private struct ProPanelTexture: View {
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        Canvas { context, size in
-            let color = self.colorScheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.08)
-            for y in stride(from: 2.0, through: size.height, by: 6.5) {
-                let offset = Int(y / 6.5).isMultiple(of: 2) ? 0.0 : 3.25
-                for x in stride(from: 2.0 + offset, through: size.width, by: 6.5) {
-                    let dot = CGRect(x: x, y: y, width: 0.7, height: 0.7)
-                    context.fill(Path(ellipseIn: dot), with: .color(color))
-                }
-            }
-        }
-    }
-}
-
-private struct ProLightGlassModifier: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
-    let radius: CGFloat
-
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *), self.colorScheme == .light {
-            content.glassEffect(.regular, in: .rect(cornerRadius: self.radius))
-        } else {
-            content
-        }
-    }
-}
-
-private struct ProGlassSurfaceModifier: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
-    let fill: Color
-    let stroke: Color
-    let radius: CGFloat
-    let isProminent: Bool
-    var interactive = false
-
-    func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: self.radius, style: .continuous)
-        let surfaced = content.background {
-            shape
-                .fill(self.fill)
-                .overlay {
-                    shape.strokeBorder(self.stroke, lineWidth: self.isProminent ? 1.2 : 1)
-                }
-        }
-
-        if #available(iOS 26.0, *), self.colorScheme == .light {
-            surfaced.glassEffect(
-                self.interactive ? .regular.interactive() : .regular,
-                in: .rect(cornerRadius: self.radius))
-        } else {
-            surfaced
-        }
-    }
-}
-
 extension View {
+    @ViewBuilder
+    func openClawToolbarGlyphScale() -> some View {
+        if #available(iOS 27.1, *) {
+            self.modifier(OpenClawVerticalToolbarGlyphScale())
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func openClawToolbarHitTarget(preservesIntrinsicWidth: Bool = false) -> some View {
+        if #available(iOS 27.1, *) {
+            self.modifier(OpenClawToolbarHitTarget(preservesIntrinsicWidth: preservesIntrinsicWidth))
+        } else if preservesIntrinsicWidth {
+            self.frame(minHeight: 44)
+        } else {
+            self.frame(width: 44, height: 44)
+        }
+    }
+
     func proPanelSurface(
         tint: Color? = nil,
         radius: CGFloat = OpenClawProMetric.cardRadius,
         isProminent: Bool = false) -> some View
     {
-        self.modifier(ProPanelSurfaceModifier(
+        modifier(ProPanelSurfaceModifier(
             tint: tint,
             radius: radius,
             isProminent: isProminent))
     }
 
-    func proGlassSurface(
-        fill: Color,
-        stroke: Color,
-        radius: CGFloat,
-        isProminent: Bool = false,
-        interactive: Bool = false) -> some View
-    {
-        self.modifier(ProGlassSurfaceModifier(
-            fill: fill,
-            stroke: stroke,
-            radius: radius,
-            isProminent: isProminent,
-            interactive: interactive))
+    @ViewBuilder
+    func openClawGlassButton(prominent: Bool = false, tint: Color? = nil) -> some View {
+        if prominent {
+            self
+                .font(OpenClawType.subheadSemiBold)
+                .buttonStyle(.glassProminent)
+                .tint(tint ?? OpenClawBrand.prominentFill)
+                .foregroundStyle(OpenClawBrand.prominentForeground)
+        } else {
+            self
+                .font(OpenClawType.subheadSemiBold)
+                .buttonStyle(.glass)
+                .tint(tint)
+        }
+    }
+}
+
+@available(iOS 27.1, *)
+private struct OpenClawVerticalToolbarGlyphScale: ViewModifier {
+    @Environment(\.toolbarVerticalEdge) private var verticalEdge
+
+    func body(content: Content) -> some View {
+        // Enlarge only the artwork inside its matching 52pt target. Follow
+        // the system bar's actual axis instead of guessing from screen width.
+        content.scaleEffect(
+            self.verticalEdge != nil && UIDevice.current.userInterfaceIdiom == .phone ? 1.3 : 1)
+    }
+}
+
+@available(iOS 27.1, *)
+private struct OpenClawToolbarHitTarget: ViewModifier {
+    @Environment(\.toolbarVerticalEdge) private var verticalEdge
+    let preservesIntrinsicWidth: Bool
+
+    func body(content: Content) -> some View {
+        let isSideToolbar = self.verticalEdge != nil && UIDevice.current.userInterfaceIdiom == .phone
+        let size: CGFloat = isSideToolbar ? 52 : 44
+        content.frame(
+            minWidth: isSideToolbar || !self.preservesIntrinsicWidth ? size : nil,
+            maxWidth: isSideToolbar || !self.preservesIntrinsicWidth ? size : nil,
+            minHeight: size,
+            maxHeight: self.preservesIntrinsicWidth && !isSideToolbar ? nil : size)
     }
 }
 
@@ -243,16 +147,26 @@ private struct ProPanelSurfaceModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .background {
-                ProPanelBackground(
-                    radius: self.radius,
-                    tint: self.tint,
-                    isProminent: self.isProminent)
+                let shape = RoundedRectangle(cornerRadius: self.radius, style: .continuous)
+                shape
+                    .fill(OpenClawBrand.surfaceRaised)
+                    .overlay {
+                        shape.strokeBorder(self.borderStyle, lineWidth: 1)
+                    }
             }
-            .modifier(ProLightGlassModifier(radius: self.radius))
             .shadow(
-                color: self.colorScheme == .dark ? .black.opacity(0.60) : .black.opacity(0.045),
-                radius: self.isProminent ? 20 : 12,
-                y: self.isProminent ? 10 : 6)
+                color: self.isProminent
+                    ? (self.colorScheme == .dark ? .black.opacity(0.14) : .black.opacity(0.045))
+                    : .clear,
+                radius: self.isProminent ? 5 : 0,
+                y: self.isProminent ? 2 : 0)
+    }
+
+    private var borderStyle: Color {
+        if let tint {
+            return tint.opacity(self.isProminent ? 0.18 : 0.10)
+        }
+        return OpenClawBrand.border
     }
 }
 
@@ -262,316 +176,393 @@ struct ProIconBadge: View {
 
     var body: some View {
         Image(systemName: self.systemName)
-            .font(.subheadline.weight(.semibold))
+            .font(OpenClawType.captionSemiBold)
             .foregroundStyle(self.color)
-            .frame(width: 34, height: 34)
+            .frame(width: 30, height: 30)
             .background {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: OpenClawRadius.xs, style: .continuous)
                     .fill(self.color.opacity(0.12))
             }
     }
 }
 
-struct ProStatusDot: View {
-    var color: Color
+struct OpenClawSidebarHeaderAction {
+    let systemName: String
+    let accessibilityLabel: OpenClawTextValue
+    var accessibilityIdentifier: String?
+    /// The drawer's reveal control stays in its toolbar slot while the drawer covers it.
+    /// Only the button observes this presentation.
+    var drawerPresentation: RootSidebarPresentation?
+    var hasApprovalAttention = false
+    let action: () -> Void
 
-    var body: some View {
-        Circle()
-            .fill(self.color)
-            .frame(width: 8, height: 8)
-            .shadow(color: self.color.opacity(0.35), radius: 4)
+    /// Read only in the button to avoid rebuilding the destination or its toolbar.
+    var isShown: Bool {
+        self.drawerPresentation?.isPresented != true
     }
 }
 
-struct ProValuePill: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let value: String
-    let color: Color
+/// Builds `content` for a destination that owns the sidebar reveal control.
+struct OpenClawSidebarRevealContent<Content: View>: View {
+    let action: OpenClawSidebarHeaderAction?
+    @ViewBuilder let content: (OpenClawSidebarHeaderAction) -> Content
 
     var body: some View {
-        Text(self.value)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(self.color)
-            .lineLimit(1)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background {
-                Capsule()
-                    .fill(self.color.opacity(self.colorScheme == .dark ? 0.12 : 0.08))
+        if let action = self.action {
+            self.content(action)
+        }
+    }
+}
+
+/// Keeps navigation bar visibility tied to the destination's header configuration.
+struct OpenClawSidebarRevealToolbarVisibility: ViewModifier {
+    let action: OpenClawSidebarHeaderAction?
+    let visibility: (_ hasRevealControl: Bool) -> Visibility
+
+    func body(content: Content) -> some View {
+        content.toolbar(self.visibility(self.action != nil), for: .navigationBar)
+    }
+}
+
+struct OpenClawRoundNavigationButton<Glyph: View>: View {
+    let action: () -> Void
+    @ViewBuilder let glyph: () -> Glyph
+
+    var body: some View {
+        Button(action: self.action) {
+            self.glyph().openClawToolbarHitTarget().contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: Circle())
+    }
+}
+
+/// Every destination draws the sidebar control as the same interactive glass circle.
+struct OpenClawSidebarControlButton: View {
+    let action: OpenClawSidebarHeaderAction
+
+    private static let chatMenuGlyph = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 8)).image { _ in
+        UIColor.black.setFill()
+        UIBezierPath(roundedRect: CGRect(x: 0, y: 0, width: 16, height: 2), cornerRadius: 1).fill()
+        UIBezierPath(roundedRect: CGRect(x: 0, y: 6, width: 10, height: 2), cornerRadius: 1).fill()
+    }
+
+    var body: some View {
+        self.identified(self.button.buttonStyle(.plain))
+            .glassEffect(.regular.interactive(), in: Circle())
+            .opacity(self.action.isShown ? 1 : 0)
+    }
+
+    private var button: some View {
+        Button(action: self.action.action) {
+            Label {
+                self.action.accessibilityLabel.text
+                    .font(OpenClawType.body)
+            } icon: {
+                self.icon
             }
+            .labelStyle(.iconOnly)
+        }
+        .openClawToolbarHitTarget()
+        .contentShape(Rectangle())
+        .accessibilityLabel(self.action.accessibilityLabel.text)
+        .accessibilityValue(self.action.hasApprovalAttention
+            ? String(localized: "Needs approval")
+            : "")
+    }
+
+    private var icon: some View {
+        Image(uiImage: Self.chatMenuGlyph)
+            .renderingMode(.template)
+            .foregroundStyle(Color(uiColor: .label))
+            .openClawToolbarGlyphScale()
+            .frame(width: OpenClawProMetric.compactControlSize, height: OpenClawProMetric.compactControlSize)
+            .overlay(alignment: .topTrailing) {
+                if self.action.hasApprovalAttention {
+                    Circle()
+                        .fill(OpenClawBrand.warn)
+                        .frame(width: 7, height: 7)
+                        .padding(7)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func identified(_ button: some View) -> some View {
+        if let accessibilityIdentifier = self.action.accessibilityIdentifier {
+            button.accessibilityIdentifier(accessibilityIdentifier)
+        } else {
+            button
+        }
+    }
+}
+
+struct OpenClawSidebarToolbarItem: ToolbarContent {
+    let action: OpenClawSidebarHeaderAction
+    let placement: ToolbarItemPlacement
+
+    @ToolbarContentBuilder
+    var body: some ToolbarContent {
+        if #available(iOS 27.1, *) {
+            self.item.axisBehavior(.verticalPreferred).visibilityPriority(.high)
+        } else {
+            self.item
+        }
+    }
+
+    private var item: some ToolbarContent {
+        ToolbarItem(placement: self.placement) {
+            OpenClawSidebarControlButton(action: self.action)
+        }
+        // The button owns its background; do not add a second one in the toolbar.
+        .sharedBackgroundVisibility(.hidden)
+    }
+}
+
+struct OpenClawGlassControlGroup<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        GlassEffectContainer(spacing: 8) {
+            self.content
+        }
+    }
+}
+
+enum OpenClawNoticeDetail {
+    case accent(String)
+    case requestID(String)
+}
+
+struct OpenClawNoticeBanner: View {
+    let icon: String
+    let title: OpenClawTextValue
+    let message: OpenClawTextValue
+    let ownerLabel: OpenClawTextValue
+    let tint: Color
+    var detail: OpenClawNoticeDetail?
+    var primaryActionTitle: OpenClawTextValue?
+    var onPrimaryAction: (() -> Void)?
+    var secondaryActionTitle: OpenClawTextValue?
+    var onSecondaryAction: (() -> Void)?
+
+    var body: some View {
+        ProCard(tint: self.tint, padding: 14) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
+                    ProIconBadge(systemName: self.icon, color: self.tint)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            self.title.text
+                                .font(OpenClawType.subheadSemiBold)
+                                .multilineTextAlignment(.leading)
+                            Spacer(minLength: 0)
+                            self.ownerLabel.text
+                                .font(OpenClawType.captionSemiBold)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        self.message.text
+                            .font(OpenClawType.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        self.detailView
+                    }
+                }
+
+                if self.onPrimaryAction != nil || self.onSecondaryAction != nil {
+                    OpenClawGlassControlGroup {
+                        HStack(spacing: 10) {
+                            if let primaryActionTitle, let onPrimaryAction {
+                                Button(action: onPrimaryAction) {
+                                    primaryActionTitle.text
+                                        .font(OpenClawType.captionSemiBold)
+                                }
+                                .font(OpenClawType.captionSemiBold)
+                                .openClawGlassButton(prominent: true)
+                                .controlSize(.small)
+                            }
+                            if let secondaryActionTitle, let onSecondaryAction {
+                                Button(action: onSecondaryAction) {
+                                    secondaryActionTitle.text
+                                        .font(OpenClawType.captionSemiBold)
+                                }
+                                .font(OpenClawType.captionSemiBold)
+                                .openClawGlassButton()
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var detailView: some View {
+        if let detail {
+            switch detail {
+            case let .accent(value):
+                Text(value)
+                    .font(OpenClawType.captionMedium)
+                    .foregroundStyle(self.tint)
+                    .fixedSize(horizontal: false, vertical: true)
+            case let .requestID(value):
+                Text(verbatim: String(
+                    format: String(localized: "Request ID: %@"),
+                    value))
+                    .font(OpenClawType.monoSmallMedium)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+}
+
+struct OpenClawAdaptiveHeaderRow<Leading: View, Accessory: View>: View {
+    let title: OpenClawTextValue
+    let subtitle: OpenClawTextValue?
+    var titleFont: Font = OpenClawType.title3SemiBold
+    var subtitleFont: Font = OpenClawType.subhead
+    var subtitleLineLimit: Int? = 2
+    @ViewBuilder let leading: Leading
+    @ViewBuilder let accessory: Accessory
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            self.horizontalLayout
+            self.stackedLayout
+        }
+    }
+
+    private var horizontalLayout: some View {
+        HStack(alignment: .top, spacing: 12) {
+            self.leading
+
+            self.titleBlock
+                .layoutPriority(1)
+
+            Spacer(minLength: 8)
+
+            self.accessory
+                .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    private var stackedLayout: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                self.leading
+
+                self.titleBlock
+                    .layoutPriority(1)
+
+                Spacer(minLength: 8)
+            }
+
+            HStack {
+                Spacer(minLength: 0)
+                self.accessory
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+    }
+
+    private var titleBlock: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            self.title.text
+                .font(self.titleFont)
+                .lineLimit(2)
+                .minimumScaleFactor(0.86)
+                .fixedSize(horizontal: false, vertical: true)
+            if let subtitle {
+                subtitle.text
+                    .font(self.subtitleFont)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(self.subtitleLineLimit)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+/// Shared switch indicator replacing the 3 duplicated capsule toggles.
+/// Native Toggle only hits the switch edge on iOS 26; this full-width button approach
+/// gives the whole row a tap target.
+struct OpenClawToggleIndicator: View {
+    let isOn: Bool
+
+    var body: some View {
+        // The native switch's footprint (63x28 on iOS 26), so a Settings row with this indicator
+        // is as tall as one with a system Toggle.
+        Capsule()
+            .fill(self.isOn ? OpenClawBrand.switchOn : Color.secondary.opacity(0.35))
+            .frame(width: 63, height: 28)
+            .overlay(alignment: self.isOn ? .trailing : .leading) {
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 24, height: 24)
+                    .padding(2)
+                    .shadow(color: Color.black.opacity(0.14), radius: 1, x: 0, y: 1)
+            }
+    }
+}
+
+enum OpenClawStatusTone {
+    case ok
+    case warn
+    case accent
+    case muted
+
+    var color: Color {
+        switch self {
+        case .ok: OpenClawBrand.ok
+        case .warn: OpenClawBrand.warn
+        case .accent: OpenClawBrand.accent
+        case .muted: OpenClawBrand.textSecondary
+        }
+    }
+}
+
+struct OpenClawStatusBadge: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let label: OpenClawTextValue
+    let tone: OpenClawStatusTone
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(self.tone.color)
+                .frame(width: 7, height: 7)
+                .shadow(color: self.tone.color.opacity(0.55), radius: 3)
+            self.label.text
+                .font(OpenClawType.caption2SemiBold)
+                .foregroundStyle(self.tone.color)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background {
+            Capsule()
+                .fill(self.tone.color.opacity(self.colorScheme == .dark ? 0.14 : 0.10))
+        }
     }
 }
 
 struct OpenClawProMark: View {
     var size: CGFloat = 42
     var shadowRadius: CGFloat = 10
+    /// Opt-in tap Easter eggs; leave off when the mark sits inside a control.
+    var interactive = false
+    var paused = false
 
     var body: some View {
-        Image("OpenClawIcon")
-            .resizable()
-            .scaledToFit()
+        OpenClawMascotView(interactive: self.interactive, paused: self.paused)
             .frame(width: self.size, height: self.size)
-            .shadow(color: OpenClawBrand.accent.opacity(0.28), radius: self.shadowRadius, y: self.shadowRadius / 2)
+            .shadow(color: OpenClawBrand.accent.opacity(0.18), radius: self.shadowRadius, y: self.shadowRadius / 3)
             .accessibilityLabel("OpenClaw")
-    }
-}
-
-struct ProProgressBar: View {
-    let progress: Double
-    var color: Color = OpenClawBrand.accentHot
-
-    var body: some View {
-        GeometryReader { proxy in
-            let clamped = max(0, min(self.progress, 1))
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.primary.opacity(0.10))
-                Capsule()
-                    .fill(self.color)
-                    .frame(width: proxy.size.width * clamped)
-            }
-        }
-        .frame(height: 3)
-    }
-}
-
-struct ProWorkRow: View {
-    let icon: String
-    let title: String
-    let detail: String
-    let state: String
-    let trailing: String
-    let color: Color
-    var progress: Double?
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            ProIconBadge(systemName: self.icon, color: self.color)
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(self.title)
-                        .font(.subheadline.weight(.semibold))
-                    Spacer(minLength: 8)
-                    Text(self.trailing)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Text(self.detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                HStack(spacing: 8) {
-                    if let progress {
-                        ProProgressBar(progress: progress, color: self.color)
-                            .frame(maxWidth: 120)
-                    }
-                    Text(self.state)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(self.color)
-                }
-            }
-        }
-        .padding(.vertical, 9)
-    }
-}
-
-struct ProCapsule: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let title: String
-    let color: Color
-    var icon: String?
-
-    var body: some View {
-        HStack(spacing: 6) {
-            if let icon {
-                Image(systemName: icon)
-                    .font(.caption.weight(.semibold))
-            }
-            Text(self.title)
-                .font(.caption.weight(.semibold))
-        }
-        .foregroundStyle(self.color)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background {
-            Capsule()
-                .fill(self.color.opacity(self.colorScheme == .dark ? 0.16 : 0.10))
-                .overlay {
-                    Capsule()
-                        .strokeBorder(self.color.opacity(self.colorScheme == .dark ? 0.30 : 0.18), lineWidth: 1)
-                }
-        }
-    }
-}
-
-struct ProSegmentedControl: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let labels: [String]
-    @Binding var selection: Int
-
-    var body: some View {
-        HStack(spacing: 4) {
-            ForEach(Array(self.labels.enumerated()), id: \.offset) { index, label in
-                Button {
-                    self.selection = index
-                } label: {
-                    Text(label)
-                        .font(.subheadline.weight(self.selection == index ? .semibold : .regular))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(self.segmentFill(isSelected: self.selection == index), in: Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(4)
-        .background {
-            Capsule()
-                .fill(self.trackFill)
-                .overlay {
-                    Capsule().strokeBorder(self.trackStroke, lineWidth: 1)
-                }
-        }
-    }
-
-    private func segmentFill(isSelected: Bool) -> Color {
-        guard isSelected else { return .clear }
-        return self.colorScheme == .dark ? Color.white.opacity(0.12) : Color.primary.opacity(0.08)
-    }
-
-    private var trackFill: Color {
-        self.colorScheme == .dark ? Color.white.opacity(0.045) : Color.white.opacity(0.72)
-    }
-
-    private var trackStroke: Color {
-        self.colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)
-    }
-}
-
-struct ProHeroActionButton: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let title: String
-    let detail: String
-    let systemImage: String
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: self.action) {
-            HStack(spacing: 12) {
-                Image(systemName: self.systemImage)
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 42, height: 42)
-                    .background(OpenClawBrand.accentHot, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(self.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Text(self.detail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 8)
-
-                Image(systemName: "arrow.right")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(OpenClawBrand.accentHot)
-            }
-            .padding(12)
-            .proGlassSurface(
-                fill: self.colorScheme == .dark ? Color.white.opacity(0.045) : Color.white.opacity(0.68),
-                stroke: OpenClawBrand.accent.opacity(self.colorScheme == .dark ? 0.22 : 0.14),
-                radius: 18,
-                isProminent: true,
-                interactive: true)
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-struct ProMetricTile: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let title: String
-    let value: String
-    let icon: String
-    let color: Color
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Image(systemName: self.icon)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(self.color)
-                    .frame(width: 24, height: 24)
-                    .background(self.color.opacity(self.colorScheme == .dark ? 0.18 : 0.10), in: Circle())
-                Spacer(minLength: 4)
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(self.value)
-                    .font(.headline.weight(.bold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.72)
-                Text(self.title)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-        }
-        .padding(11)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .proGlassSurface(
-            fill: self.colorScheme == .dark ? Color.white.opacity(0.04) : Color.white.opacity(0.52),
-            stroke: self.color.opacity(self.colorScheme == .dark ? 0.18 : 0.10),
-            radius: 16)
-    }
-}
-
-struct ProStatusRow: View {
-    let icon: String
-    let title: String
-    let detail: String
-    let value: String
-    let color: Color
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            ProIconBadge(systemName: self.icon, color: self.color)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(self.title)
-                    .font(.subheadline.weight(.semibold))
-                Text(self.detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 8)
-            ProValuePill(value: self.value, color: self.color)
-        }
-        .padding(.vertical, 11)
-    }
-}
-
-struct ProTimelineRow: View {
-    let done: Bool
-    let title: String
-    let detail: String
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            ProIconBadge(
-                systemName: self.done ? "checkmark.circle.fill" : "clock.fill",
-                color: self.done ? OpenClawBrand.ok : OpenClawBrand.warn)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(self.title)
-                    .font(.subheadline.weight(.medium))
-                Text(self.detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
     }
 }

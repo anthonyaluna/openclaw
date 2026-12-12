@@ -1,44 +1,75 @@
-/** Doctor checks and repair effects for cached shell completion setup. */
 import { spawnSync } from "node:child_process";
-import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { resolveOpenClawCliInvocation } from "../../cli-invocation.mjs";
 import { note } from "../../packages/terminal-core/src/note.js";
-import { resolveCliName } from "../cli/cli-name.js";
+import { CLI_NAME } from "../cli/cli-name.js";
 import {
   completionCacheExists,
+  COMPLETION_SKIP_PLUGIN_COMMANDS_ENV,
+  findOptionalCompletionInstallFailure,
   formatCompletionReloadCommand,
   installCompletion,
   isCompletionInstalled,
   resolveCompletionCachePath,
+  resolveCompletionProfileHint,
   resolveCompletionProfilePath,
   resolveShellFromEnv,
   usesSlowDynamicCompletion,
+  type CompletionShell,
 } from "../cli/completion-runtime.js";
 import type { HealthFinding, HealthRepairEffect } from "../flows/health-checks.js";
 import { resolveOpenClawPackageRoot } from "../infra/openclaw-root.js";
-import type { RuntimeEnv } from "../runtime.js";
+import { resolveExternalPackageRuntimeEntrypointUrl } from "../infra/runtime-process-url.js";
+import { resolveRuntimeArgs } from "../infra/runtime-worker-url.js";
+import type { DoctorMaintenancePending } from "./doctor-maintenance-pending.js";
 import type { DoctorPrompter } from "./doctor-prompter.js";
-
-type CompletionShell = "zsh" | "bash" | "fish" | "powershell";
 
 const COMPLETION_CACHE_WRITE_TIMEOUT_MS = 30_000;
 
-function resolveCompletionReloadPath(shell: CompletionShell): string {
-  if (shell === "powershell") {
-    return resolveCompletionProfilePath("powershell");
-  }
-  return `~/.${shell === "zsh" ? "zshrc" : shell === "bash" ? "bashrc" : "config/fish/config.fish"}`;
-}
+type ShellCompletionStatusOptions = {
+  shell?: CompletionShell;
+};
 
-function formatCompletionReloadNote(
-  shell: CompletionShell,
+export type CompletionCacheGenerationOptions = ShellCompletionStatusOptions & {
+  generationMode: "core-only" | "full";
+};
+
+async function installCompletionForDoctor(
+  { shell, cachePath }: ShellCompletionStatus,
   action: "installed" | "upgraded",
-): string {
-  const profilePath = resolveCompletionReloadPath(shell);
-  return `Shell completion ${action}. Restart your shell or run: ${formatCompletionReloadCommand(shell, profilePath)}`;
+): Promise<void> {
+  try {
+    await installCompletion(shell, true, CLI_NAME);
+    const reloadCommand = formatCompletionReloadCommand(shell, resolveCompletionProfileHint(shell));
+    note(
+      `Shell completion ${action}. Restart your shell or run: ${reloadCommand}`,
+      "Shell completion",
+    );
+  } catch (err) {
+    // Completion is optional; permission and encoding failures stay nonfatal with session recovery.
+    const failure = findOptionalCompletionInstallFailure(err);
+    if (!failure) {
+      throw err;
+    }
+    const command = formatCompletionReloadCommand(shell, cachePath);
+    if (failure.kind === "write") {
+      const failedPath = failure.error.path ?? resolveCompletionProfilePath(shell);
+      note(
+        `Shell completion could not be ${action} (permission or read-only error at ${failedPath}). For this ${shell} session only, run:\n${command}`,
+        "Shell completion",
+      );
+      return;
+    }
+    note(
+      `Shell completion could not be ${action} (profile is not valid UTF-8 at ${failure.profilePath}). The file was left untouched. For this ${shell} session only, run:\n${command}`,
+      "Shell completion",
+    );
+  }
 }
 
-/** Generate the completion cache by spawning the CLI. */
-async function generateCompletionCache(): Promise<boolean> {
+async function generateCompletionCache(
+  options: CompletionCacheGenerationOptions,
+): Promise<boolean> {
   const root = await resolveOpenClawPackageRoot({
     moduleUrl: import.meta.url,
     argv1: process.argv[1],
@@ -48,10 +79,26 @@ async function generateCompletionCache(): Promise<boolean> {
     return false;
   }
 
-  const binPath = path.join(root, "openclaw.mjs");
-  const result = spawnSync(process.execPath, [binPath, "completion", "--write-state"], {
+  const binPath = fileURLToPath(resolveExternalPackageRuntimeEntrypointUrl("cliLauncher", root));
+  const args = ["completion", "--write-state"];
+  if (options.shell) {
+    args.push("--shell", options.shell);
+  }
+  const env = { ...process.env };
+  // The mode is explicit so ambient repair state cannot silently change a full user-facing cache.
+  if (options.generationMode === "core-only") {
+    env[COMPLETION_SKIP_PLUGIN_COMMANDS_ENV] = "1";
+  } else {
+    delete env[COMPLETION_SKIP_PLUGIN_COMMANDS_ENV];
+  }
+  const invocation = resolveOpenClawCliInvocation({
+    entryPath: binPath,
+    execArgv: resolveRuntimeArgs(),
+    args,
+  });
+  const result = spawnSync(invocation.command, invocation.args, {
     cwd: root,
-    env: process.env,
+    env,
     encoding: "utf-8",
     timeout: COMPLETION_CACHE_WRITE_TIMEOUT_MS,
   });
@@ -59,20 +106,13 @@ async function generateCompletionCache(): Promise<boolean> {
   return result.status === 0;
 }
 
-export type ShellCompletionStatus = {
-  shell: CompletionShell;
-  profileInstalled: boolean;
-  cacheExists: boolean;
-  cachePath: string;
-  /** True if profile uses slow dynamic pattern like `source <(openclaw completion ...)` */
-  usesSlowPattern: boolean;
-};
+export type ShellCompletionStatus = Awaited<ReturnType<typeof checkShellCompletionStatus>>;
 
-/** Check the status of shell completion for the current shell. */
 export async function checkShellCompletionStatus(
   binName = "openclaw",
-): Promise<ShellCompletionStatus> {
-  const shell = resolveShellFromEnv() as CompletionShell;
+  options: ShellCompletionStatusOptions = {},
+) {
+  const shell = options.shell ?? resolveShellFromEnv();
   const profileInstalled = await isCompletionInstalled(shell, binName);
   const cacheExists = await completionCacheExists(shell, binName);
   const cachePath = resolveCompletionCachePath(shell, binName);
@@ -87,46 +127,37 @@ export async function checkShellCompletionStatus(
   };
 }
 
-/** Converts shell completion status into health findings shown by check flows. */
 export function shellCompletionStatusToHealthFindings(
   status: ShellCompletionStatus,
 ): readonly HealthFinding[] {
-  const checkId = "core/doctor/shell-completion";
-  const pathLocal = `shellCompletion.${status.shell}`;
-  if (status.usesSlowPattern) {
-    return [
-      {
-        checkId,
-        severity: "info",
-        message: `Your ${status.shell} profile uses slow dynamic completion (source <(...)).`,
-        path: pathLocal,
-        fixHint: "Run `openclaw doctor --fix` to upgrade to cached completion.",
-      },
-    ];
+  if (!status.usesSlowPattern && (!status.profileInstalled || status.cacheExists)) {
+    return [];
   }
-  if (status.profileInstalled && !status.cacheExists) {
-    return [
-      {
-        checkId,
-        severity: "info",
-        message: `Shell completion is configured in your ${status.shell} profile but the cache is missing.`,
-        path: pathLocal,
-        fixHint: `Run \`openclaw completion --write-state\` or \`openclaw doctor --fix\` to regenerate ${status.cachePath}.`,
-      },
-    ];
-  }
-  return [];
+  return [
+    {
+      checkId: "core/doctor/shell-completion",
+      severity: "info",
+      message: status.usesSlowPattern
+        ? `Your ${status.shell} profile uses slow dynamic completion (source <(...)).`
+        : `Shell completion is configured in your ${status.shell} profile but the cache is missing.`,
+      path: `shellCompletion.${status.shell}`,
+      fixHint: status.usesSlowPattern
+        ? "Run `openclaw doctor --fix` to upgrade to cached completion."
+        : `Run \`openclaw completion --write-state\` or \`openclaw doctor --fix\` to regenerate ${status.cachePath}.`,
+    },
+  ];
 }
 
-/** Converts shell completion status into dry-run repair effects for health check reporting. */
 export function shellCompletionStatusToRepairEffects(
   status: ShellCompletionStatus,
 ): readonly HealthRepairEffect[] {
   const effects: HealthRepairEffect[] = [];
-  if (status.usesSlowPattern && !status.cacheExists) {
+  if (!status.cacheExists && (status.usesSlowPattern || status.profileInstalled)) {
     effects.push({
       kind: "state",
-      action: "would-generate-completion-cache",
+      action: status.usesSlowPattern
+        ? "would-generate-completion-cache"
+        : "would-regenerate-completion-cache",
       target: status.cachePath,
       dryRunSafe: true,
     });
@@ -138,20 +169,9 @@ export function shellCompletionStatusToRepairEffects(
       target: status.shell,
       dryRunSafe: false,
     });
-  } else if (status.profileInstalled && !status.cacheExists) {
-    effects.push({
-      kind: "state",
-      action: "would-regenerate-completion-cache",
-      target: status.cachePath,
-      dryRunSafe: true,
-    });
   }
   return effects;
 }
-
-export type DoctorCompletionOptions = {
-  nonInteractive?: boolean;
-};
 
 /**
  * Repairs shell completion setup when doctor runs interactively.
@@ -159,88 +179,76 @@ export type DoctorCompletionOptions = {
  * Slow dynamic profiles are upgraded to cached completion; configured profiles with a missing
  * cache regenerate it; missing completion prompts unless non-interactive mode is active.
  */
+/** A finding is repaired; a missing profile is offered only when Doctor can ask. */
+function planShellCompletionRepair(
+  status: ShellCompletionStatus,
+  options: { nonInteractive?: boolean },
+): { finding?: HealthFinding; offerInstall: boolean } {
+  const [finding] = shellCompletionStatusToHealthFindings(status);
+  return {
+    finding,
+    offerInstall: !finding && !status.profileInstalled && options.nonInteractive !== true,
+  };
+}
+
+/** Read-only: whether `doctorShellCompletion` would write the cache or a shell profile. */
+export async function checkShellCompletionRepairPending(
+  options: { nonInteractive?: boolean } = {},
+): Promise<DoctorMaintenancePending> {
+  const plan = planShellCompletionRepair(await checkShellCompletionStatus(CLI_NAME), options);
+  return plan.finding || plan.offerInstall ? "work" : "none";
+}
+
 export async function doctorShellCompletion(
-  _runtime: RuntimeEnv,
   prompter: DoctorPrompter,
-  options: DoctorCompletionOptions = {},
+  options: { nonInteractive?: boolean } = {},
 ): Promise<void> {
-  const cliName = resolveCliName();
-  const status = await checkShellCompletionStatus(cliName);
+  const status = await checkShellCompletionStatus(CLI_NAME);
+  const regenerate = !status.usesSlowPattern && status.profileInstalled;
+  const { finding, offerInstall } = planShellCompletionRepair(status, options);
 
   // Slow dynamic completion runs the CLI during shell startup; cache it to keep login shells fast.
-  if (status.usesSlowPattern) {
+  if (finding) {
     note(
-      `Your ${status.shell} profile uses slow dynamic completion (source <(...)).\nUpgrading to cached completion for faster shell startup...`,
+      `${finding.message}\n${status.usesSlowPattern ? "Upgrading to cached completion for faster shell startup..." : "Regenerating cache..."}`,
       "Shell completion",
     );
-
-    if (!status.cacheExists) {
-      const generated = await generateCompletionCache();
-      if (!generated) {
-        note(
-          `Failed to generate completion cache. Run \`${cliName} completion --write-state\` manually.`,
-          "Shell completion",
-        );
-        return;
-      }
-    }
-
-    await installCompletion(status.shell, true, cliName);
-    note(formatCompletionReloadNote(status.shell, "upgraded"), "Shell completion");
+  } else if (
+    !offerInstall ||
+    !(await prompter.confirm({
+      message: `Enable ${status.shell} shell completion for ${CLI_NAME}?`,
+      initialValue: true,
+    }))
+  ) {
     return;
   }
 
-  if (status.profileInstalled && !status.cacheExists) {
-    note(
-      `Shell completion is configured in your ${status.shell} profile but the cache is missing.\nRegenerating cache...`,
-      "Shell completion",
-    );
-    const generated = await generateCompletionCache();
-    if (generated) {
-      note(`Completion cache regenerated at ${status.cachePath}`, "Shell completion");
-    } else {
+  if (!status.usesSlowPattern || !status.cacheExists) {
+    const generated = await generateCompletionCache({ generationMode: "core-only" });
+    if (!generated) {
       note(
-        `Failed to regenerate completion cache. Run \`${cliName} completion --write-state\` manually.`,
+        `Failed to ${regenerate ? "regenerate" : "generate"} completion cache. Run \`${CLI_NAME} completion --write-state\` manually.`,
         "Shell completion",
       );
-    }
-    return;
-  }
-
-  if (!status.profileInstalled) {
-    if (options.nonInteractive) {
       return;
     }
-
-    const shouldInstall = await prompter.confirm({
-      message: `Enable ${status.shell} shell completion for ${cliName}?`,
-      initialValue: true,
-    });
-
-    if (shouldInstall) {
-      const generated = await generateCompletionCache();
-      if (!generated) {
-        note(
-          `Failed to generate completion cache. Run \`${cliName} completion --write-state\` manually.`,
-          "Shell completion",
-        );
-        return;
-      }
-
-      await installCompletion(status.shell, true, cliName);
-      note(formatCompletionReloadNote(status.shell, "installed"), "Shell completion");
-    }
   }
+  if (regenerate) {
+    note(`Completion cache regenerated at ${status.cachePath}`, "Shell completion");
+    return;
+  }
+  await installCompletionForDoctor(status, status.usesSlowPattern ? "upgraded" : "installed");
 }
 
 /** Ensures the shell completion cache exists without prompting during setup/update flows. */
-export async function ensureCompletionCacheExists(binName = "openclaw"): Promise<boolean> {
-  const shell = resolveShellFromEnv() as CompletionShell;
-  const cacheExists = await completionCacheExists(shell, binName);
-
-  if (cacheExists) {
+export async function ensureCompletionCacheExists(
+  binName: string,
+  options: CompletionCacheGenerationOptions,
+): Promise<boolean> {
+  const shell = options.shell ?? resolveShellFromEnv();
+  if (await completionCacheExists(shell, binName)) {
     return true;
   }
 
-  return generateCompletionCache();
+  return generateCompletionCache(options);
 }

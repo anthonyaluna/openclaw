@@ -1,148 +1,172 @@
-// Payload fallback tests cover fallback prompt payloads for isolated cron runs.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { FailoverError } from "../../agents/failover-error.js";
 import {
-  makeIsolatedAgentTurnJob,
-  makeIsolatedAgentTurnParams,
-  setupRunCronIsolatedAgentTurnSuite,
-} from "./run.suite-helpers.js";
-import {
-  isCliProviderMock,
-  loadRunCronIsolatedAgentTurn,
-  mockRunCronFallbackPassthrough,
-  resolveConfiguredModelRefMock,
-  resolveCliRuntimeExecutionProviderMock,
-  resolveAgentModelFallbacksOverrideMock,
-  runCliAgentMock,
-  runEmbeddedAgentMock,
-  runWithModelFallbackMock,
-} from "./run.test-harness.js";
+  runFallbackModelAttempt,
+  runInitialModelFallbackAttempt,
+  type TestModelFallbackRunnerParams,
+} from "../../agents/test-helpers/model-fallback-runner.test-support.js";
+import { makeIsolatedAgentJobFixture, makeIsolatedAgentParamsFixture } from "./job-fixtures.js";
+import { setupRunCronIsolatedAgentTurnSuite } from "./run.suite-helpers.js";
+import * as harness from "./run.test-harness.js";
 
-const runCronIsolatedAgentTurn = await loadRunCronIsolatedAgentTurn();
-
-function requireModelFallbackRequest(): {
-  fallbacksOverride?: string[];
-  provider?: string;
-  model?: string;
-} {
-  const request = runWithModelFallbackMock.mock.calls[0]?.[0] as
-    | {
-        fallbacksOverride?: string[];
-        provider?: string;
-        model?: string;
-      }
-    | undefined;
-  if (!request) {
-    throw new Error("Expected model fallback request");
-  }
-  return request;
-}
+const runCronIsolatedAgentTurn = await harness.loadRunCronIsolatedAgentTurn();
+const runtimeAuthority = {
+  version: 1,
+  runtimeId: "codex",
+  namespace: "codex.apps",
+  payload: { version: 1 },
+};
+const runJob = (job: Record<string, unknown>) =>
+  runCronIsolatedAgentTurn(
+    makeIsolatedAgentParamsFixture({ job: makeIsolatedAgentJobFixture(job) }),
+  );
 describe("runCronIsolatedAgentTurn — payload.fallbacks", () => {
   setupRunCronIsolatedAgentTurnSuite({ fast: true });
 
-  it.each([
-    {
-      name: "passes payload.fallbacks as fallbacksOverride when defined",
-      payload: {
-        kind: "agentTurn",
-        message: "test",
-        fallbacks: ["anthropic/claude-sonnet-4-6", "openai/gpt-5"],
-      },
-      expectedFallbacks: ["anthropic/claude-sonnet-4-6", "openai/gpt-5"],
-    },
-    {
-      name: "falls back to agent-level fallbacks when payload.fallbacks is undefined",
-      payload: { kind: "agentTurn", message: "test" },
-      agentFallbacks: ["openai/gpt-4o"],
-      expectedFallbacks: ["openai/gpt-4o"],
-    },
-    {
-      name: "payload.fallbacks=[] disables fallbacks even when agent config has them",
-      payload: { kind: "agentTurn", message: "test", fallbacks: [] },
-      agentFallbacks: ["openai/gpt-4o"],
-      expectedFallbacks: [],
-    },
-  ])("$name", async ({ payload, agentFallbacks, expectedFallbacks }) => {
-    if (agentFallbacks) {
-      resolveAgentModelFallbacksOverrideMock.mockReturnValue(agentFallbacks);
-    }
+  it("forwards reauthorization recovery after an explicit tools cap clears app authority", async () => {
+    harness.mockRunCronFallbackPassthrough();
+    harness.resolveEffectiveAgentRuntimeMock.mockReturnValue("codex");
 
-    const result = await runCronIsolatedAgentTurn(
-      makeIsolatedAgentTurnParams({
-        job: makeIsolatedAgentTurnJob({ payload }),
-      }),
-    );
+    const result = await runJob({
+      ownerProfileId: "legacy-owner",
+      createdActor: { type: "human", source: "profile", id: "legacy-owner" },
+      runtimeAuthorityRecoveryRequired: true,
+      payload: { kind: "agentTurn", message: "use calendar", toolsAllow: ["read"] },
+    });
 
     expect(result.status).toBe("ok");
-    expect(runWithModelFallbackMock).toHaveBeenCalledOnce();
-    expect(requireModelFallbackRequest().fallbacksOverride).toEqual(expectedFallbacks);
+    expect(harness.runEmbeddedAgentMock).toHaveBeenCalledWith(
+      expect.objectContaining({ scheduledRuntimeAuthorityRecoveryRequired: true }),
+    );
   });
 
-  it("plans Anthropic fallbacks canonically while executing compatible attempts through Claude CLI", async () => {
-    isCliProviderMock.mockImplementation((provider: string) => provider === "claude-cli");
-    resolveCliRuntimeExecutionProviderMock.mockImplementation(
-      ({ provider }: { provider: string }) => (provider === "anthropic" ? "claude-cli" : undefined),
-    );
-    resolveConfiguredModelRefMock.mockReturnValue({
-      provider: "anthropic",
-      model: "claude-opus-4-6",
+  it("does not reuse ambient credentials after human ownership transfer", async () => {
+    const result = await runJob({
+      ownerProfileId: "new-human-owner",
+      ownerTransferPending: true,
+      runtimeAuthorityRecoveryRequired: true,
     });
-    runCliAgentMock.mockResolvedValue({
-      payloads: [{ text: "fallback ok" }],
-      meta: { agentMeta: {} },
-    });
-    runWithModelFallbackMock.mockImplementation(async ({ provider, model, run }) => {
-      const firstResult = await run(provider, model);
-      const secondResult = await run("anthropic", "claude-sonnet-4-6");
-      return {
-        result: secondResult ?? firstResult,
-        provider: "anthropic",
-        model: "claude-sonnet-4-6",
-        attempts: [],
-      };
-    });
+    expect(result.status).toBe("error");
+    expect(result.error).toContain("fresh execution authority");
+    expect(harness.runEmbeddedAgentMock).not.toHaveBeenCalled();
+    expect(harness.runCliAgentMock).not.toHaveBeenCalled();
+  });
 
-    const result = await runCronIsolatedAgentTurn(
-      makeIsolatedAgentTurnParams({
-        cfg: {
-          agents: {
-            defaults: {
-              model: {
-                primary: "anthropic/claude-opus-4-6",
-                fallbacks: ["anthropic/claude-sonnet-4-6"],
-              },
-              models: {
-                "anthropic/claude-opus-4-6": { agentRuntime: { id: "claude-cli" } },
-                "anthropic/claude-sonnet-4-6": { agentRuntime: { id: "claude-cli" } },
-              },
-            },
+  it.each([
+    { name: "a different embedded runtime", runtime: "openclaw", cli: false },
+    { name: "a CLI execution path", runtime: "codex", cli: true },
+  ])("fails closed before executing stored Codex authority on $name", async ({ runtime, cli }) => {
+    harness.mockRunCronFallbackPassthrough();
+    harness.resolveEffectiveAgentRuntimeMock.mockReturnValue(runtime);
+    harness.isCliProviderMock.mockReturnValue(cli);
+
+    const result = await runJob({ runtimeAuthority });
+
+    expect(result.status).toBe("error");
+    expect(result.error).toContain("authority captured for the codex runtime");
+    expect(harness.runEmbeddedAgentMock).not.toHaveBeenCalled();
+    expect(harness.runCliAgentMock).not.toHaveBeenCalled();
+  });
+
+  it("does not persist an authority-incompatible fallback on the run continuation", async () => {
+    harness.resolveEffectiveAgentRuntimeMock.mockImplementation(
+      ({ provider }: { provider: string }) => (provider === "openai" ? "codex" : "openclaw"),
+    );
+    harness.runEmbeddedAgentMock.mockRejectedValueOnce(new Error("primary failed"));
+    harness.runWithModelFallbackMock.mockImplementation(
+      async (params: TestModelFallbackRunnerParams) => {
+        await expect(runInitialModelFallbackAttempt(params)).rejects.toThrow("primary failed");
+        return await runFallbackModelAttempt(params, "anthropic", "claude-sonnet-4-6", "unknown");
+      },
+    );
+
+    const result = await runJob({ runtimeAuthority });
+
+    expect(result.status).toBe("error");
+    expect(result.error).toContain("authority captured for the codex runtime");
+    const persistedRunRows = await Promise.all(
+      harness.patchSessionEntryMock.mock.calls.flatMap((call, index) => {
+        const scope = call[0] as { sessionKey?: string };
+        const callResult = harness.patchSessionEntryMock.mock.results[index];
+        return scope.sessionKey?.includes(":run:") && callResult?.type === "return"
+          ? [callResult.value]
+          : [];
+      }),
+    );
+    expect(persistedRunRows).not.toHaveLength(0);
+    for (const persistedRunRow of persistedRunRows) {
+      expect(persistedRunRow).toMatchObject({ modelProvider: "openai", model: "gpt-5.4" });
+    }
+  });
+
+  it("preserves saved Access when an embedded fallback repairs its own request", async () => {
+    const actual = await vi.importActual<typeof import("../../agents/model-fallback-runner.js")>(
+      "../../agents/model-fallback-runner.js",
+    );
+    harness.runWithModelFallbackMock.mockImplementation(actual.runWithModelFallback);
+    const cronSession = harness.makeCronSession({
+      sessionEntry: harness.makeCronSessionEntry({
+        modelProvider: "openai",
+        model: "gpt-5.4",
+        cyberAccessProgram: "daybreak_blue",
+      }),
+      isNewSession: false,
+    });
+    harness.resolveCronSessionMock.mockReturnValue(cronSession);
+    harness.runEmbeddedAgentMock.mockImplementation(async (params) => {
+      if (params.model === "gpt-5.4") {
+        throw new FailoverError("LLM request timed out.", {
+          reason: "timeout",
+          provider: "openai",
+          model: "gpt-5.4",
+        });
+      }
+      expect(params.modelRoutingProvenance?.stage).toBe("fallback");
+      return {
+        payloads: [{ text: "fallback report" }],
+        meta: {
+          agentMeta: {
+            sessionId: params.sessionId,
+            provider: "openai",
+            model: "gpt-5.2",
+            cyberAccessProgramRepair: { previous: "daybreak_blue", program: "standard" },
           },
         },
+      };
+    });
+    const result = await runCronIsolatedAgentTurn(
+      makeIsolatedAgentParamsFixture({
+        cfg: {
+          agents: { defaults: { model: { primary: "openai/gpt-5.4" } } },
+        },
+        job: makeIsolatedAgentJobFixture({
+          payload: { kind: "agentTurn", message: "Report.", fallbacks: ["openai/gpt-5.2"] },
+          delivery: { mode: "none" },
+        }),
       }),
     );
-
-    expect(result.status).toBe("ok");
-    expect(runWithModelFallbackMock).toHaveBeenCalledOnce();
-    const fallbackRequest = requireModelFallbackRequest();
-    expect(fallbackRequest.provider).toBe("anthropic");
-    expect(fallbackRequest.model).toBe("claude-opus-4-6");
-    expect(runCliAgentMock.mock.calls.map((call) => [call[0].provider, call[0].model])).toEqual([
-      ["claude-cli", "claude-opus-4-6"],
-      ["claude-cli", "claude-sonnet-4-6"],
-    ]);
+    expect(result.status, result.error).toBe("ok");
+    expect(harness.runEmbeddedAgentMock).toHaveBeenCalledTimes(2);
+    expect(cronSession.sessionEntry).toMatchObject({
+      modelProvider: "openai",
+      model: "gpt-5.2",
+      cyberAccessProgram: "daybreak_blue",
+    });
   });
 
-  it("forwards subagent fallbacks into the embedded runner for internal failover decisions", async () => {
-    mockRunCronFallbackPassthrough();
+  it("uses default subagent fallbacks ahead of a named agent's primary through the run path", async () => {
+    harness.mockRunCronFallbackPassthrough();
+    const research = {
+      model: { primary: "anthropic/claude-opus-4-6", fallbacks: ["openai/gpt-5.4"] },
+    };
+    harness.resolveAgentConfigMock.mockReturnValue(research);
 
     const result = await runCronIsolatedAgentTurn(
-      makeIsolatedAgentTurnParams({
+      makeIsolatedAgentParamsFixture({
+        agentId: "research",
         cfg: {
           agents: {
             defaults: {
-              model: {
-                primary: "anthropic/claude-opus-4-6",
-                fallbacks: ["openai/gpt-5.4"],
-              },
               subagents: {
                 model: {
                   primary: "kimi/kimi-code",
@@ -150,18 +174,17 @@ describe("runCronIsolatedAgentTurn — payload.fallbacks", () => {
                 },
               },
             },
+            entries: { research },
           },
         },
       }),
     );
 
     expect(result.status).toBe("ok");
-    expect(requireModelFallbackRequest().fallbacksOverride).toEqual([
-      "openai/gpt-5.2",
-      "zai/glm-5",
-    ]);
-    expect(runEmbeddedAgentMock).toHaveBeenCalledOnce();
-    expect(runEmbeddedAgentMock.mock.calls[0]?.[0]).toMatchObject({
+    expect(harness.runWithModelFallbackMock.mock.calls[0]?.[0]).toMatchObject({
+      fallbacksOverride: ["openai/gpt-5.2", "zai/glm-5"],
+    });
+    expect(harness.runEmbeddedAgentMock.mock.calls[0]?.[0]).toMatchObject({
       modelFallbacksOverride: ["openai/gpt-5.2", "zai/glm-5"],
     });
   });

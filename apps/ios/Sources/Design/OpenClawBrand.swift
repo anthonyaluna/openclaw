@@ -1,3 +1,6 @@
+import Observation
+import OpenClawChatUI
+import OpenClawKit
 import SwiftUI
 
 enum AppAppearancePreference: String, CaseIterable, Identifiable {
@@ -21,14 +24,6 @@ enum AppAppearancePreference: String, CaseIterable, Identifiable {
         self.rawValue
     }
 
-    var label: String {
-        switch self {
-        case .system: "System"
-        case .light: "Light"
-        case .dark: "Dark"
-        }
-    }
-
     var colorScheme: ColorScheme? {
         switch self {
         case .system: nil
@@ -36,110 +31,309 @@ enum AppAppearancePreference: String, CaseIterable, Identifiable {
         case .dark: .dark
         }
     }
+}
 
-    var userInterfaceStyle: UIUserInterfaceStyle {
-        switch self {
-        case .system: .unspecified
-        case .light: .light
-        case .dark: .dark
+@MainActor
+@Observable
+final class AppAppearanceModel {
+    private(set) var preference: AppAppearancePreference
+
+    init(userDefaults: UserDefaults = .standard) {
+        let storedPreference = userDefaults.string(forKey: AppAppearancePreference.storageKey)
+            .flatMap(AppAppearancePreference.init(rawValue:))
+        self.preference = AppAppearancePreference.launchArgumentPreference ?? storedPreference ?? .system
+        if AppAppearancePreference.launchArgumentPreference != nil {
+            userDefaults.set(self.preference.rawValue, forKey: AppAppearancePreference.storageKey)
+        }
+    }
+
+    func select(_ preference: AppAppearancePreference, userDefaults: UserDefaults = .standard) {
+        guard self.preference != preference else { return }
+        userDefaults.set(preference.rawValue, forKey: AppAppearancePreference.storageKey)
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            self.preference = preference
         }
     }
 }
 
 enum OpenClawBrand {
-    static let lightCanvasTop = Color(red: 246 / 255.0, green: 247 / 255.0, blue: 249 / 255.0)
-    static let lightCanvasMiddle = Color(red: 250 / 255.0, green: 251 / 255.0, blue: 252 / 255.0)
-    static let lightCanvasBottom = Color.white
-    static let darkCanvasTop = Color(red: 3 / 255.0, green: 7 / 255.0, blue: 7 / 255.0)
-    static let darkCanvasMiddle = Color(red: 13 / 255.0, green: 17 / 255.0, blue: 17 / 255.0)
-    static let darkCanvasBottom = Color(red: 17 / 255.0, green: 18 / 255.0, blue: 20 / 255.0)
+    // Carapace semantic palette: these tokens are shared by voice surfaces that
+    // need the web system's quieter ink/paper hierarchy in native SwiftUI.
+    static let carapaceElevated = Color(red: 32 / 255.0, green: 32 / 255.0, blue: 36 / 255.0)
+    static let carapaceCoral = Color(red: 245 / 255.0, green: 101 / 255.0, blue: 74 / 255.0)
+    static let carapaceSea = Color(red: 79 / 255.0, green: 200 / 255.0, blue: 174 / 255.0)
+    static let uiAccent = OpenClawIOSBrand.accent
+    static let uiAccentFill = uiAccent
+    // periphery:ignore - Keep the legacy UIKit hot-accent fill name for source compatibility.
+    static let uiAccentHot = uiAccentFill
+    // periphery:ignore - Keep the legacy UIKit hot-accent foreground name for source compatibility.
+    static let uiAccentHotForeground = uiAccent
+    static let uiVoid = OpenClawIOSBrand.canvas
+    static let uiObsidian = OpenClawIOSBrand.raisedSurface
+    static let uiTextSecondary = OpenClawIOSBrand.secondaryText
+    static let uiOK = adaptiveUIColor(light: (22, 101, 52), dark: (95, 191, 127))
+    static let uiWarn = adaptiveUIColor(light: (146, 64, 14), dark: (245, 158, 11))
+    static let uiDanger = OpenClawIOSBrand.danger
+    static let uiInfo = adaptiveUIColor(light: (29, 78, 216), dark: (96, 165, 250))
 
-    static let accent = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 198 / 255.0, green: 62 / 255.0, blue: 56 / 255.0, alpha: 1)
-            : UIColor(red: 183 / 255.0, green: 56 / 255.0, blue: 51 / 255.0, alpha: 1)
-    })
-    static let accentHot = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 232 / 255.0, green: 92 / 255.0, blue: 86 / 255.0, alpha: 1)
-            : UIColor(red: 204 / 255.0, green: 75 / 255.0, blue: 69 / 255.0, alpha: 1)
-    })
-    static let danger = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 252 / 255.0, green: 165 / 255.0, blue: 165 / 255.0, alpha: 1)
-            : UIColor(red: 185 / 255.0, green: 28 / 255.0, blue: 28 / 255.0, alpha: 1)
-    })
-    static let ok = Color(red: 34 / 255.0, green: 197 / 255.0, blue: 94 / 255.0)
-    static let warn = Color(red: 245 / 255.0, green: 158 / 255.0, blue: 11 / 255.0)
-    static let graphite = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 20 / 255.0, green: 22 / 255.0, blue: 24 / 255.0, alpha: 1)
-            : UIColor(red: 246 / 255.0, green: 247 / 255.0, blue: 249 / 255.0, alpha: 1)
-    })
-    static let graphiteElevated = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 34 / 255.0, green: 36 / 255.0, blue: 39 / 255.0, alpha: 1)
-            : UIColor.white
-    })
-    static let graphiteSoft = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 148 / 255.0, green: 163 / 255.0, blue: 184 / 255.0, alpha: 1)
-            : UIColor(red: 102 / 255.0, green: 112 / 255.0, blue: 133 / 255.0, alpha: 1)
-    })
+    static let accent = Color(uiColor: Self.uiAccent)
+    /// The app's default tint is primary ink, so a system button, toolbar item, alert action, link, list label or
+    /// selection mark that names no color stays neutral. Red is opt-in: Send, approved brand moments, switches
+    /// (`switchOn`), unread marks and destructive or failed states ask for it by name.
+    static let uiDefaultTint = UIColor.label
+    static let defaultTint = Color(uiColor: Self.uiDefaultTint)
+    /// Filled primary buttons (glass prominent, bordered prominent, the onboarding primary action) use ink.
+    static let prominentFill = Color(uiColor: OpenClawIOSBrand.prominentFill)
+    static let prominentForeground = Color(uiColor: OpenClawIOSBrand.prominentForeground)
+    static let switchOn = Color(uiColor: OpenClawIOSBrand.switchOn)
+    static let accentFill = Color(uiColor: Self.uiAccentFill)
+    // periphery:ignore - Keep the legacy SwiftUI hot-accent fill name for source compatibility.
+    static let accentHot = Color(uiColor: Self.uiAccentHot)
+    // periphery:ignore - Keep the legacy SwiftUI hot-accent foreground name for source compatibility.
+    static let accentHotForeground = Color(uiColor: Self.uiAccentHotForeground)
+    static let canvas = Color(uiColor: Self.uiVoid)
+    static let surfaceRaised = Color(uiColor: Self.uiObsidian)
+    static let surfaceMuted = Color(uiColor: OpenClawIOSBrand.mutedSurface)
+    static let sidebarSurface = Color(uiColor: adaptiveUIColor(light: (245, 244, 243), dark: (35, 35, 34)))
+    static let selection = Color(uiColor: adaptiveUIColor(light: (227, 226, 225), dark: (50, 50, 49)))
+    static let border = Color(uiColor: OpenClawIOSBrand.border)
+    static let textStrong = Color(uiColor: OpenClawIOSBrand.strongText)
+    static let text = Color(uiColor: OpenClawIOSBrand.text)
+    static let textSecondary = Color(uiColor: Self.uiTextSecondary)
+    static let textTertiary = Color(uiColor: OpenClawIOSBrand.tertiaryText)
+    // periphery:ignore - Keep the legacy SwiftUI name for the canvas color for source compatibility.
+    static let void = canvas
+    // periphery:ignore - Keep the legacy SwiftUI name for the raised surface color for source compatibility.
+    static let obsidian = surfaceRaised
+    static let danger = Color(uiColor: Self.uiDanger)
+    static let ok = Color(uiColor: Self.uiOK)
+    static let warn = Color(uiColor: Self.uiWarn)
+    static let activationCanvas = canvas
+    static let activationSurface = surfaceRaised
+    static let activationInsetSurface = surfaceMuted
+    static let activationNeutralSurface = surfaceRaised
+    static let activationNeutralInsetSurface = surfaceMuted
+    static let activationNeutralStroke = border
+    static let activationNeutralDivider = border
+    static let activationPrimaryAction = accentFill
+    static let activationPrimaryActionText = Color.white
+    static let activationHairline = border
+    static let activationGlow = Color(uiColor: adaptiveUIColor(light: (228, 78, 67), dark: (255, 111, 96)))
 
-    static var sheetBackground: LinearGradient {
+    /// Keep the authored waveform and onboarding artwork colors independent of UI tint.
+    fileprivate static let voiceWaveformAccent = Color(uiColor: adaptiveUIColor(
+        light: (183, 56, 51),
+        dark: (255, 107, 102)))
+    private static let activationGradientAccent = Color(uiColor: adaptiveUIColor(
+        light: (209, 54, 51),
+        dark: (238, 82, 76)))
+
+    static let sheetBackground = canvas
+
+    static var activationCanvasGradient: LinearGradient {
         LinearGradient(
             colors: [
-                graphite,
-                graphiteElevated.opacity(0.96),
-                Color(uiColor: .systemBackground),
+                activationCanvas,
+                activationCanvas,
             ],
             startPoint: .topLeading,
             endPoint: .bottomTrailing)
     }
 
-    static var toolbarChrome: LinearGradient {
+    static var activationInsetGradient: LinearGradient {
         LinearGradient(
             colors: [
-                graphiteElevated.opacity(0.92),
-                graphite.opacity(0.78),
+                activationInsetSurface.opacity(0.94),
+                activationInsetSurface,
+                activationSurface.opacity(0.36),
+            ],
+            startPoint: .top,
+            endPoint: .bottom)
+    }
+
+    static var activationNeutralGradient: LinearGradient {
+        LinearGradient(
+            colors: [
+                activationNeutralInsetSurface,
+                activationNeutralSurface,
+            ],
+            startPoint: .top,
+            endPoint: .bottom)
+    }
+
+    static var activationPrimaryGradient: LinearGradient {
+        LinearGradient(
+            colors: [
+                Color(red: 1.0, green: 0.42, blue: 0.34),
+                activationGlow,
+                activationGradientAccent,
+                Color(red: 0.66, green: 0.12, blue: 0.12),
             ],
             startPoint: .topLeading,
             endPoint: .bottomTrailing)
     }
 
-    static func glassFill(brighten: Bool) -> Color {
-        Color.black.opacity(brighten ? 0.10 : 0.22)
-    }
-
-    static func glassStroke(brighten: Bool, increasedContrast: Bool, active: Bool = false) -> Color {
-        if active {
-            return self.accent.opacity(increasedContrast ? 0.70 : 0.46)
+    private static func adaptiveUIColor(
+        light: (red: CGFloat, green: CGFloat, blue: CGFloat),
+        dark: (red: CGFloat, green: CGFloat, blue: CGFloat)) -> UIColor
+    {
+        UIColor { traits in
+            let components = traits.userInterfaceStyle == .dark ? dark : light
+            return UIColor(
+                red: components.red / 255,
+                green: components.green / 255,
+                blue: components.blue / 255,
+                alpha: 1)
         }
-        return Color.white.opacity(increasedContrast ? 0.50 : (brighten ? 0.24 : 0.16))
     }
+}
 
-    static func formSectionHeader(_ title: String) -> some View {
-        Text(title)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(self.accent)
-            .textCase(.uppercase)
-    }
+extension TalkWaveformPalette {
+    /// iOS app branding for shared voice contours. This lives with the palette
+    /// owner so removing a presentation surface cannot remove the app theme.
+    static let openClawBrand = TalkWaveformPalette(
+        active: [
+            OpenClawBrand.carapaceCoral,
+            OpenClawBrand.carapaceSea,
+            OpenClawBrand.voiceWaveformAccent,
+        ],
+        inactive: [
+            Color(uiColor: .systemGray2),
+            Color(uiColor: .systemGray3),
+            Color(uiColor: .systemGray4),
+        ])
+}
 
-    static func canvasColors(for colorScheme: ColorScheme) -> [Color] {
-        colorScheme == .dark
-            ? [self.darkCanvasTop, self.darkCanvasMiddle, self.darkCanvasBottom]
-            : [self.lightCanvasTop, self.lightCanvasMiddle, self.lightCanvasBottom]
+struct OpenClawActivationGlyph: View {
+    let size: CGFloat
+    var mood: OpenClawMascotMood = .idle
+    /// Opt-in tap Easter eggs; leave off when the glyph sits inside a control.
+    var interactive = false
+
+    var body: some View {
+        OpenClawMascotView(floats: false, mood: self.mood, interactive: self.interactive)
+            .frame(width: self.size, height: self.size)
+            .shadow(
+                color: OpenClawBrand.activationGlow.opacity(0.18),
+                radius: self.size * 0.12,
+                x: 0,
+                y: self.size * 0.05)
+            .accessibilityHidden(true)
     }
 }
 
 extension View {
     func openClawSheetChrome() -> some View {
         self
-            .tint(OpenClawBrand.accent)
+            .openClawSheetHeaderEdge()
+            .tint(.primary)
             .background {
                 OpenClawBrand.sheetBackground
                     .ignoresSafeArea()
             }
+    }
+
+    func openClawCraftSurface(cornerRadius: CGFloat = 24) -> some View {
+        self
+            .background {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(OpenClawBrand.activationSurface)
+                    .shadow(
+                        color: Color.black.opacity(0.07),
+                        radius: 16,
+                        x: 0,
+                        y: 8)
+            }
+            .overlay(alignment: .top) {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(Color.white.opacity(0.36), lineWidth: 0.5)
+                    .blendMode(.plusLighter)
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(OpenClawBrand.activationHairline, lineWidth: 0.5)
+            }
+    }
+}
+
+/// Capsule surface shared by the branded button styles, using system
+/// Liquid Glass (prominent is tinted).
+/// No gradients, sheens, or shadows: they turn into a muddy halo on dark surfaces.
+enum OpenClawButtonSurfaceKind {
+    case prominent
+    case secondary
+}
+
+private struct OpenClawButtonSurfaceModifier: ViewModifier {
+    let kind: OpenClawButtonSurfaceKind
+    let isEnabled: Bool
+
+    private var isFilled: Bool {
+        self.kind == .prominent && self.isEnabled
+    }
+
+    func body(content: Content) -> some View {
+        content.glassEffect(self.glass, in: .capsule)
+    }
+
+    private var glass: Glass {
+        self.isFilled ? .regular.tint(OpenClawBrand.prominentFill).interactive() : .regular.interactive(self.isEnabled)
+    }
+}
+
+extension View {
+    func openClawButtonSurface(
+        _ kind: OpenClawButtonSurfaceKind,
+        isEnabled: Bool) -> some View
+    {
+        self.modifier(OpenClawButtonSurfaceModifier(kind: kind, isEnabled: isEnabled))
+    }
+
+    /// System prominent button with the ink fill.
+    func openClawProminentButton() -> some View {
+        self.buttonStyle(.borderedProminent)
+            .tint(OpenClawBrand.prominentFill)
+            .foregroundStyle(OpenClawBrand.prominentForeground)
+    }
+}
+
+struct OpenClawPrimaryActionButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    var height: CGFloat = 54
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(OpenClawType.subheadSemiBold)
+            .foregroundStyle(self.isEnabled ? OpenClawBrand.prominentForeground : Color.secondary)
+            // Spinners inside the label take the label color, not the tint, over the ink fill.
+            .tint(self.isEnabled ? OpenClawBrand.prominentForeground : Color.secondary)
+            .multilineTextAlignment(.center)
+            .lineLimit(2)
+            .minimumScaleFactor(0.8)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: self.height)
+            .openClawButtonSurface(.prominent, isEnabled: self.isEnabled)
+            .contentShape(Capsule(style: .continuous))
+    }
+}
+
+struct OpenClawSecondaryActionButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    var height: CGFloat = 50
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(OpenClawType.subheadSemiBold)
+            // Neutral ink: the accent belongs to the one primary action on the screen.
+            .foregroundStyle(self.isEnabled ? Color.primary : Color.secondary)
+            .multilineTextAlignment(.center)
+            .lineLimit(2)
+            .minimumScaleFactor(0.8)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: self.height)
+            .openClawButtonSurface(.secondary, isEnabled: self.isEnabled)
+            .contentShape(Capsule(style: .continuous))
     }
 }

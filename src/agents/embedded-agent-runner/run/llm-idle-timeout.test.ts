@@ -1,553 +1,681 @@
-// LLM idle-timeout tests cover timeout selection and stream wrapping for
-// embedded provider calls, including local-provider and cron exceptions.
-import { MAX_TIMER_TIMEOUT_MS } from "@openclaw/normalization-core/number-coercion";
-import type { AssistantMessageEventStream } from "openclaw/plugin-sdk/llm";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import type { OpenClawConfig } from "../../../config/config.js";
 import {
-  DEFAULT_LLM_IDLE_TIMEOUT_MS,
-  resolveLlmIdleTimeoutMs,
-  streamWithIdleTimeout,
-} from "./llm-idle-timeout.js";
+  notifyLlmRequestActivity,
+  type FirstStreamEventInternalOptions,
+} from "@openclaw/ai/internal/runtime";
+import { toErrorObject as toLintErrorObject } from "@openclaw/normalization-core/error-coercion";
+import {
+  createAssistantMessageEventStream,
+  type AssistantMessage,
+  type AssistantMessageEvent,
+  type AssistantMessageEventStream,
+} from "openclaw/plugin-sdk/llm";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { notifyProviderStreamOpened } from "../../../../packages/ai/src/transports/transport-stream-shared.js";
+import { createDeferred } from "../../../../test/helpers/promise.js";
+import {
+  areDiagnosticsEnabledForProcess,
+  setDiagnosticsEnabledForProcess,
+} from "../../../infra/diagnostic-events.js";
+import {
+  getDiagnosticSessionActivitySnapshot,
+  markDiagnosticEmbeddedRunStarted,
+  resetDiagnosticRunActivityForTest,
+} from "../../../logging/diagnostic-run-activity.js";
+import { SESSION_WATCHDOG_WARNING_MS } from "../../../sessions/session-controller.watchdog-state.js";
+import {
+  createSessionControllerWatchdog,
+  type SessionControllerWatchdogAttempt,
+} from "../../../sessions/session-controller.watchdog.js";
+import { AsyncWorkScope } from "../../../shared/async-work-scope.js";
+import {
+  clearToolActivityRun,
+  notifyToolActivity,
+} from "../../../shared/tool-activity-heartbeat.js";
+import { createAgentRunRestartAbortError } from "../../run-termination.js";
+import type { StreamFn } from "../../runtime/index.js";
+import { makeAgentAssistantMessage } from "../../test-helpers/agent-message-fixtures.js";
+import { wrapStreamFnRepairMalformedToolCallArguments } from "./attempt.tool-call-argument-repair.js";
+import { streamWithIdleTimeout } from "./llm-idle-timeout.js";
+import { withEmbeddedAttemptToolActivity } from "./tool-activity-heartbeat.js";
 
-describe("resolveLlmIdleTimeoutMs", () => {
-  it("returns default when config is undefined", () => {
-    expect(resolveLlmIdleTimeoutMs()).toBe(DEFAULT_LLM_IDLE_TIMEOUT_MS);
-  });
+function openStream(
+  baseFn: StreamFn,
+  onTimeout?: Parameters<typeof streamWithIdleTimeout>[2],
+  watchdogOptions?: Parameters<typeof streamWithIdleTimeout>[3],
+  options: Parameters<StreamFn>[2] = {},
+) {
+  const streamFn = streamWithIdleTimeout(baseFn, 50, onTimeout, watchdogOptions);
+  return streamFn({} as Parameters<StreamFn>[0], {} as Parameters<StreamFn>[1], options);
+}
 
-  it("returns default when agent defaults are missing", () => {
-    const cfg = { agents: {} } as OpenClawConfig;
-    expect(resolveLlmIdleTimeoutMs({ cfg })).toBe(DEFAULT_LLM_IDLE_TIMEOUT_MS);
-  });
+function sourceFixture(
+  source: ReturnType<StreamFn> | StreamFn,
+  watchdogOptions?: Parameters<typeof streamWithIdleTimeout>[3],
+  options?: Parameters<StreamFn>[2],
+  decorate: (stream: StreamFn) => StreamFn = (stream) => stream,
+) {
+  let signal: AbortSignal | undefined;
+  const onTimeout = vi.fn();
+  const producer: StreamFn = (model, context, request) => {
+    signal = request?.signal;
+    return typeof source === "function" ? source(model, context, request) : source;
+  };
+  return {
+    stream: openStream(decorate(producer), onTimeout, watchdogOptions, options),
+    onTimeout,
+    signal: () => signal,
+  };
+}
 
-  it("caps agents.defaults.timeoutSeconds fallback at the default idle watchdog", () => {
-    const cfg = { agents: { defaults: { timeoutSeconds: 300 } } } as OpenClawConfig;
-    expect(resolveLlmIdleTimeoutMs({ cfg })).toBe(DEFAULT_LLM_IDLE_TIMEOUT_MS);
-  });
+function textDelta(delta: string) {
+  return { type: "text_delta" as const, contentIndex: 0, delta };
+}
 
-  it("uses agents.defaults.timeoutSeconds when it is shorter than the default idle watchdog", () => {
-    const cfg = { agents: { defaults: { timeoutSeconds: 30 } } } as OpenClawConfig;
-    expect(resolveLlmIdleTimeoutMs({ cfg })).toBe(30_000);
-  });
+async function expectDelta(
+  next: Promise<IteratorResult<AssistantMessageEvent>>,
+  delay: number,
+  delta: string,
+) {
+  await vi.advanceTimersByTimeAsync(delay);
+  await expect(next).resolves.toEqual({ done: false, value: textDelta(delta) });
+}
 
-  it("caps an explicit run timeout override at the default idle watchdog", () => {
-    expect(resolveLlmIdleTimeoutMs({ runTimeoutMs: 900_000 })).toBe(DEFAULT_LLM_IDLE_TIMEOUT_MS);
-  });
-
-  it("uses an explicit run timeout override when shorter than the default idle watchdog", () => {
-    expect(resolveLlmIdleTimeoutMs({ runTimeoutMs: 30_000 })).toBe(30_000);
-  });
-
-  it("honors explicit cron run timeouts as the idle watchdog ceiling", () => {
-    expect(resolveLlmIdleTimeoutMs({ trigger: "cron", runTimeoutMs: 600_000 })).toBe(600_000);
-  });
-
-  it("disables the idle watchdog when an explicit run timeout disables timeouts", () => {
-    expect(resolveLlmIdleTimeoutMs({ runTimeoutMs: MAX_TIMER_TIMEOUT_MS })).toBe(0);
-  });
-
-  it("honors an explicit models.providers.<id>.timeoutSeconds for cloud providers (#77744, #78361)", () => {
-    // models.providers.<id>.timeoutSeconds is documented as the user-facing
-    // knob to extend slow model responses. The idle watchdog must respect it
-    // instead of clamping back to DEFAULT_LLM_IDLE_TIMEOUT_MS.
-    expect(resolveLlmIdleTimeoutMs({ modelRequestTimeoutMs: 300_000 })).toBe(300_000);
-  });
-
-  it("honors explicit provider timeouts for self-hosted bare hostnames", () => {
-    expect(
-      resolveLlmIdleTimeoutMs({
-        model: { baseUrl: "http://cerebro-mac:8080/v1" },
-        modelRequestTimeoutMs: 600_000,
-      }),
-    ).toBe(600_000);
-  });
-
-  it("honors short explicit provider request timeouts", () => {
-    expect(resolveLlmIdleTimeoutMs({ modelRequestTimeoutMs: 30_000 })).toBe(30_000);
-  });
-
-  it("caps provider request timeout at the max safe timeout", () => {
-    expect(
-      resolveLlmIdleTimeoutMs({ trigger: "cron", modelRequestTimeoutMs: 10_000_000_000 }),
-    ).toBe(MAX_TIMER_TIMEOUT_MS);
-  });
-
-  it("ignores invalid provider request timeout values", () => {
-    expect(resolveLlmIdleTimeoutMs({ modelRequestTimeoutMs: -1 })).toBe(
-      DEFAULT_LLM_IDLE_TIMEOUT_MS,
-    );
-    expect(resolveLlmIdleTimeoutMs({ modelRequestTimeoutMs: Infinity })).toBe(
-      DEFAULT_LLM_IDLE_TIMEOUT_MS,
-    );
-  });
-
-  it("bounds provider request timeout by agents.defaults.timeoutSeconds when shorter", () => {
-    const cfg = {
-      agents: { defaults: { timeoutSeconds: 45 } },
-    } as OpenClawConfig;
-    expect(resolveLlmIdleTimeoutMs({ cfg, modelRequestTimeoutMs: 300_000 })).toBe(45_000);
-  });
-
-  it("bounds provider request timeout by explicit run timeout when shorter", () => {
-    expect(resolveLlmIdleTimeoutMs({ modelRequestTimeoutMs: 300_000, runTimeoutMs: 45_000 })).toBe(
-      45_000,
-    );
-  });
-
-  it("does not bound explicit run timeout by agents.defaults.timeoutSeconds", () => {
-    const cfg = {
-      agents: { defaults: { timeoutSeconds: 45 } },
-    } as OpenClawConfig;
-    expect(
-      resolveLlmIdleTimeoutMs({
-        cfg,
-        modelRequestTimeoutMs: 300_000,
-        runTimeoutMs: 180_000,
-      }),
-    ).toBe(180_000);
-  });
-
-  it("honors provider request timeout when run timeout is the NO_TIMEOUT sentinel", () => {
-    // Regression: when `runTimeoutSeconds` is treated as 0, `resolveAgentTimeoutMs`
-    // hands back the max timer sentinel. An explicit per-model idle timeout
-    // must still take effect: "run is unlimited" does not imply "skip
-    // chunk-level hang detection".
-    expect(
-      resolveLlmIdleTimeoutMs({
-        modelRequestTimeoutMs: 180_000,
-        runTimeoutMs: MAX_TIMER_TIMEOUT_MS,
-      }),
-    ).toBe(180_000);
-  });
-
-  it("does not bound provider request timeout by agent default when run timeout is no-timeout", () => {
-    const cfg = {
-      agents: { defaults: { timeoutSeconds: 45 } },
-    } as OpenClawConfig;
-    expect(
-      resolveLlmIdleTimeoutMs({
-        cfg,
-        modelRequestTimeoutMs: 180_000,
-        runTimeoutMs: MAX_TIMER_TIMEOUT_MS,
-      }),
-    ).toBe(180_000);
-  });
-
-  it("uses provider request timeout for cron model calls", () => {
-    expect(resolveLlmIdleTimeoutMs({ trigger: "cron", modelRequestTimeoutMs: 300_000 })).toBe(
-      300_000,
-    );
-  });
-
-  it("disables the default idle timeout for cron when no timeout is configured", () => {
-    expect(resolveLlmIdleTimeoutMs({ trigger: "cron" })).toBe(0);
-
-    const cfg = { agents: { defaults: {} } } as OpenClawConfig;
-    expect(resolveLlmIdleTimeoutMs({ cfg, trigger: "cron" })).toBe(0);
-  });
-
-  it("caps agents.defaults.timeoutSeconds for cron before disabling the default idle timeout", () => {
-    const cfg = { agents: { defaults: { timeoutSeconds: 300 } } } as OpenClawConfig;
-    expect(resolveLlmIdleTimeoutMs({ cfg, trigger: "cron" })).toBe(DEFAULT_LLM_IDLE_TIMEOUT_MS);
-  });
-
-  it.each([
-    "http://localhost:11434",
-    "http://127.0.0.1:11434",
-    "http://127.0.0.2:11434",
-    "http://127.255.255.254:11434",
-    "http://0.0.0.0:11434",
-    "http://[::1]:11434",
-    "http://my-rig.local:11434",
-    "http://10.0.0.5:11434",
-    "http://172.16.5.10:11434",
-    "http://172.31.99.1:11434",
-    "http://192.168.1.20:11434",
-    "http://100.64.0.5:11434",
-    "http://100.127.255.254:11434",
-    // RFC 4193 IPv6 unique local (Tailscale IPv6 mesh fd7a:115c:a1e0::/48
-    // falls inside fc00::/7).
-    "http://[fc00::1]:11434",
-    "http://[fd00::1]:11434",
-    "http://[fd7a:115c:a1e0::dead:beef]:11434",
-    "http://[fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:11434",
-    // RFC 4291 IPv6 link-local.
-    "http://[fe80::1]:11434",
-    "http://[fe9a::1]:11434",
-    "http://[feab:cd::1]:11434",
-    "http://[febf::1]:11434",
-  ])("disables the default idle watchdog for local provider baseUrl %s", (baseUrl) => {
-    // Local/self-hosted providers can run much slower than hosted APIs, so the
-    // default idle watchdog is disabled unless an explicit timeout is present.
-    expect(resolveLlmIdleTimeoutMs({ model: { baseUrl } })).toBe(0);
-  });
-
-  it("keeps the default idle watchdog for Ollama cloud models routed through local Ollama", () => {
-    expect(
-      resolveLlmIdleTimeoutMs({
-        model: {
-          provider: "ollama",
-          id: "glm-5.1:cloud",
-          baseUrl: "http://127.0.0.1:11434",
-        },
-      }),
-    ).toBe(DEFAULT_LLM_IDLE_TIMEOUT_MS);
-    expect(
-      resolveLlmIdleTimeoutMs({
-        model: {
-          provider: "ollama2",
-          id: "ollama2/kimi-k2.5:cloud",
-          baseUrl: "http://localhost:11434",
-        },
-      }),
-    ).toBe(DEFAULT_LLM_IDLE_TIMEOUT_MS);
-  });
-
-  it.each([
-    "http://172.32.0.1:11434",
-    "http://192.169.1.1:11434",
-    "http://100.63.255.254:11434",
-    "http://100.128.0.1:11434",
-  ])("keeps the default idle watchdog for non-private IPv4 baseUrl %s", (baseUrl) => {
-    expect(resolveLlmIdleTimeoutMs({ model: { baseUrl } })).toBe(DEFAULT_LLM_IDLE_TIMEOUT_MS);
-  });
-
-  // Node's URL parser normalizes every IPv4-mapped loopback form
-  // (`::ffff:127.0.0.1`, `::ffff:7F00:1`, mixed case, …) to the canonical
-  // `::ffff:7f00:1`. Exercise the user-facing input shapes here so the full
-  // parse → lowercase → bracket-strip → exact-match chain is regression-tested
-  // against future URL parser behavior, not just the canonical literal.
-  it.each([
-    "http://[::ffff:127.0.0.1]:11434",
-    "http://[::ffff:7f00:1]:11434",
-    "http://[::FFFF:127.0.0.1]:11434",
-  ])("disables the default idle watchdog for IPv4-mapped loopback baseUrl %s", (baseUrl) => {
-    expect(resolveLlmIdleTimeoutMs({ model: { baseUrl } })).toBe(0);
-  });
-
-  it.each([
-    // Just outside fc00::/7 (fe.. and 00fc::/16 are not unique-local).
-    "http://[fec0::1]:11434",
-    "http://[fbff::1]:11434",
-    // Just outside fe80::/10 (fec0:: was deprecated site-local, fe7f:: not LL).
-    "http://[fe7f::1]:11434",
-    // Public IPv6.
-    "http://[2001:db8::1]:11434",
-    // Abbreviated `fc::1` expands to 00fc:0:0:...:1, first byte is 0x00, not
-    // 0xfc — outside fc00::/7. Strict first-hextet match keeps this remote.
-    "http://[fc::1]:11434",
-    // IPv4-mapped IPv6 outside loopback (private RFC 1918 in mapped form is
-    // intentionally not matched, mirroring the SSRF policy helper).
-    "http://[::ffff:10.0.0.5]:11434",
-    "http://[::ffff:192.168.1.20]:11434",
-  ])("keeps the default idle watchdog for non-private IPv6 baseUrl %s", (baseUrl) => {
-    expect(resolveLlmIdleTimeoutMs({ model: { baseUrl } })).toBe(DEFAULT_LLM_IDLE_TIMEOUT_MS);
-  });
-
-  it.each([
-    "http://10.0.0.5evil:11434",
-    "http://127.0.0.1foo:11434",
-    "http://192.168.1.20attacker.com:11434",
-    "http://10.0.0.5.evil.com:11434",
-    "http://1.2.3.4.5:11434",
-  ])(
-    "keeps the default idle watchdog for numeric-looking hostnames that are not IPv4 literals (%s)",
-    (baseUrl) => {
-      expect(resolveLlmIdleTimeoutMs({ model: { baseUrl } })).toBe(DEFAULT_LLM_IDLE_TIMEOUT_MS);
-    },
-  );
-
-  it("keeps the default idle watchdog for remote provider baseUrls", () => {
-    expect(resolveLlmIdleTimeoutMs({ model: { baseUrl: "https://api.openai.com/v1" } })).toBe(
-      DEFAULT_LLM_IDLE_TIMEOUT_MS,
-    );
-    expect(resolveLlmIdleTimeoutMs({ model: { baseUrl: "https://ollama.com" } })).toBe(
-      DEFAULT_LLM_IDLE_TIMEOUT_MS,
-    );
-  });
-
-  it("ignores malformed baseUrl and keeps the default idle watchdog", () => {
-    expect(resolveLlmIdleTimeoutMs({ model: { baseUrl: "not-a-url" } })).toBe(
-      DEFAULT_LLM_IDLE_TIMEOUT_MS,
-    );
-    expect(resolveLlmIdleTimeoutMs({ model: { baseUrl: "" } })).toBe(DEFAULT_LLM_IDLE_TIMEOUT_MS);
-  });
-
-  it("still honors an explicit provider request timeout for local providers", () => {
-    expect(
-      resolveLlmIdleTimeoutMs({
-        model: { baseUrl: "http://127.0.0.1:11434" },
-        modelRequestTimeoutMs: 600_000,
-      }),
-    ).toBe(600_000);
-  });
-
-  it("still applies agents.defaults.timeoutSeconds cap for local providers", () => {
-    const cfg = { agents: { defaults: { timeoutSeconds: 30 } } } as OpenClawConfig;
-    expect(resolveLlmIdleTimeoutMs({ cfg, model: { baseUrl: "http://127.0.0.1:11434" } })).toBe(
-      30_000,
-    );
-  });
+const TEST_RUN = "test-run";
+beforeEach(() => vi.useFakeTimers());
+afterEach(() => {
+  clearToolActivityRun(TEST_RUN);
+  vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe("streamWithIdleTimeout", () => {
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
-  function createMockAsyncIterable<T>(chunks: T[]): AsyncIterable<T> {
-    // Keep the stream fixture deterministic so timer tests only cover wrapper
-    // behavior, not async generator scheduling.
-    return {
-      [Symbol.asyncIterator]() {
-        let index = 0;
-        return {
-          async next() {
-            if (index < chunks.length) {
-              return { done: false, value: chunks[index++] };
-            }
-            return { done: true, value: undefined };
-          },
-          async return() {
-            return { done: true, value: undefined };
-          },
-        };
-      },
-    };
-  }
-
-  function createNeverYieldingStream(): AsyncIterable<unknown> {
-    return {
-      [Symbol.asyncIterator]() {
-        return {
-          async next() {
-            return new Promise<IteratorResult<unknown>>(() => {});
-          },
-        };
-      },
-    };
-  }
-
-  it("passes through model, context, and options", () => {
-    const mockStream = createMockAsyncIterable([]);
-    const baseFn = vi.fn().mockReturnValue(mockStream);
-    const wrapped = streamWithIdleTimeout(baseFn, 1000);
-
-    const model = { api: "openai", requestTimeoutMs: 5000 } as Parameters<typeof baseFn>[0];
-    const context = {} as Parameters<typeof baseFn>[1];
-    const options = {} as Parameters<typeof baseFn>[2];
-
-    void wrapped(model, context, options);
-
-    expect(baseFn).toHaveBeenCalledWith({ api: "openai", requestTimeoutMs: 1000 }, context, {
-      signal: expect.any(AbortSignal),
+  it("bounds recovery after a long request ends even if cleanup repeats", async () => {
+    const stop = vi.fn(() => "settled" as const);
+    const watchdog = createSessionControllerWatchdog({
+      startedAtMs: Date.now(),
+      isCurrent: () => true,
+      readPhase: () => "active",
+      requestStop: stop,
+      expireCleanup: stop,
     });
-  });
-
-  it("keeps model request timeouts that are shorter than the idle watchdog", () => {
-    const mockStream = createMockAsyncIterable([]);
-    const baseFn = vi.fn().mockReturnValue(mockStream);
-    const wrapped = streamWithIdleTimeout(baseFn, 1000);
-
-    const model = { requestTimeoutMs: 250 } as Parameters<typeof baseFn>[0];
-    const context = {} as Parameters<typeof baseFn>[1];
-    const options = {} as Parameters<typeof baseFn>[2];
-
-    void wrapped(model, context, options);
-
-    expect(baseFn).toHaveBeenCalledWith({ requestTimeoutMs: 250 }, context, {
-      signal: expect.any(AbortSignal),
-    });
-  });
-
-  it("throws on idle timeout", async () => {
-    vi.useFakeTimers();
-    const slowStream = createNeverYieldingStream();
-    const baseFn = vi.fn().mockReturnValue(slowStream);
-    const wrapped = streamWithIdleTimeout(baseFn, 50); // 50ms timeout
-
-    const model = {} as Parameters<typeof baseFn>[0];
-    const context = {} as Parameters<typeof baseFn>[1];
-    const options = {} as Parameters<typeof baseFn>[2];
-
-    const stream = wrapped(model, context, options) as AsyncIterable<unknown>;
+    const source = createAssistantMessageEventStream();
+    const stream = await streamWithIdleTimeout(() => source, 600_000, undefined, {
+      watchdogAttempt: watchdog.attachAttempt({ assertCurrent() {} }),
+    })({} as Parameters<StreamFn>[0], { messages: [] });
     const iterator = stream[Symbol.asyncIterator]();
-
-    const next = expect(iterator.next()).rejects.toThrow(/LLM idle timeout/);
-    await vi.advanceTimersByTimeAsync(50);
-    await next;
+    try {
+      await vi.advanceTimersByTimeAsync(510_000);
+      source.end(makeAgentAssistantMessage({ content: [], stopReason: "length" }));
+      await vi.advanceTimersByTimeAsync(0);
+      await watchdog.tick();
+      expect(stop).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(SESSION_WATCHDOG_WARNING_MS - 1);
+      await iterator.return?.();
+      await watchdog.tick();
+      expect(stop).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await watchdog.tick()).toMatchObject({ action: "stop", reason: "semantic_stall" });
+      expect(stop).toHaveBeenCalledOnce();
+    } finally {
+      await iterator.return?.();
+      watchdog.close();
+    }
   });
 
-  it("clears the connection timer when stream setup rejects", async () => {
-    vi.useFakeTimers();
-    const setupError = new Error("provider setup failed");
-    const baseFn = vi.fn().mockRejectedValue(setupError);
-
-    const onIdleTimeout = vi.fn();
-    const wrapped = streamWithIdleTimeout(baseFn, 50, onIdleTimeout);
-
-    const model = {} as Parameters<typeof baseFn>[0];
-    const context = {} as Parameters<typeof baseFn>[1];
-    const options = {} as Parameters<typeof baseFn>[2];
-
-    await expect(wrapped(model, context, options)).rejects.toThrow("provider setup failed");
-    await vi.advanceTimersByTimeAsync(50);
-
-    expect(onIdleTimeout).not.toHaveBeenCalled();
+  it("keeps watchdog allocations and abort subscriptions bounded across streamed deltas", async () => {
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    const caller = new AbortController();
+    const listeners = vi.spyOn(caller.signal, "addEventListener");
+    const source = createAssistantMessageEventStream();
+    const watched = sourceFixture(source, undefined, { signal: caller.signal });
+    const iterator = (await watched.stream)[Symbol.asyncIterator]();
+    try {
+      for (let index = 0; index < 16; index += 1) {
+        const next = iterator.next();
+        await vi.advanceTimersByTimeAsync(10);
+        notifyLlmRequestActivity(watched.signal());
+        const event = textDelta(String(index));
+        source.push(event);
+        expect((await next).value).toBe(event);
+      }
+      expect(watched.onTimeout).not.toHaveBeenCalled();
+      expect(timers.mock.calls.length).toBeLessThanOrEqual(4);
+      expect(listeners.mock.calls.length).toBeLessThanOrEqual(2);
+      const pending = iterator.next().catch((error: unknown) => error);
+      caller.abort(new Error("cancel after deltas"));
+      expect(await pending).toMatchObject({ name: "AbortError", message: "cancel after deltas" });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(watched.onTimeout).not.toHaveBeenCalled();
+    } finally {
+      source.end(makeAgentAssistantMessage({ content: [], stopReason: "aborted" }));
+      await iterator.return?.();
+    }
   });
 
   it("throws when a promise stream never resolves", async () => {
-    vi.useFakeTimers();
-    let streamSignal: AbortSignal | undefined;
-    const baseFn = vi.fn((_model, _context, options) => {
-      streamSignal = options?.signal;
-      // Simulate providers that hang during stream creation but honor abort
-      // once the idle watchdog fires.
-      return new Promise<AssistantMessageEventStream>((_resolve, reject) => {
-        streamSignal?.addEventListener("abort", () => {
-          reject(toLintErrorObject(streamSignal?.reason, "Non-Error rejection"));
-        });
-      });
-    });
-    const onIdleTimeout = vi.fn();
-    const wrapped = streamWithIdleTimeout(baseFn, 50, onIdleTimeout);
-
-    const model = {} as Parameters<typeof baseFn>[0];
-    const context = {} as Parameters<typeof baseFn>[1];
-    const options = {} as Parameters<typeof baseFn>[2];
-
-    const stream = expect(wrapped(model, context, options)).rejects.toThrow(/LLM idle timeout/);
+    const watched = sourceFixture(
+      (_model, _context, options) =>
+        new Promise<AssistantMessageEventStream>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => {
+            reject(toLintErrorObject(options?.signal?.reason, "Non-Error rejection"));
+          });
+        }),
+    );
+    const stream = expect(watched.stream).rejects.toThrow(/LLM idle timeout/);
     await vi.advanceTimersByTimeAsync(50);
     await stream;
 
-    expect(onIdleTimeout).toHaveBeenCalledTimes(1);
-    expect(streamSignal?.aborted).toBe(true);
+    expect(watched.onTimeout).toHaveBeenCalledOnce();
+    expect(watched.signal()?.aborted).toBe(true);
   });
 
   it("clears setup state when baseFn throws synchronously", async () => {
-    vi.useFakeTimers();
     const setupError = new Error("sync provider setup failed");
-    const baseFn = vi.fn(() => {
+    const baseFn: StreamFn = () => {
       throw setupError;
-    }) as unknown as Parameters<typeof streamWithIdleTimeout>[0];
+    };
     const onIdleTimeout = vi.fn();
-    const wrapped = streamWithIdleTimeout(baseFn, 50, onIdleTimeout);
-
-    const model = {} as Parameters<typeof baseFn>[0];
-    const context = {} as Parameters<typeof baseFn>[1];
-    const options = {} as Parameters<typeof baseFn>[2];
-
-    expect(() => wrapped(model, context, options)).toThrow("sync provider setup failed");
+    expect(() => openStream(baseFn, onIdleTimeout)).toThrow("sync provider setup failed");
     await vi.advanceTimersByTimeAsync(500);
 
     expect(onIdleTimeout).not.toHaveBeenCalled();
   });
 
-  it("resets timer on each chunk", async () => {
-    const chunks = [{ text: "a" }, { text: "b" }, { text: "c" }];
-    const mockStream = createMockAsyncIterable(chunks);
-    const baseFn = vi.fn().mockReturnValue(mockStream);
-    const wrapped = streamWithIdleTimeout(baseFn, 1000);
-
-    const model = {} as Parameters<typeof baseFn>[0];
-    const context = {} as Parameters<typeof baseFn>[1];
-    const options = {} as Parameters<typeof baseFn>[2];
-
-    const stream = wrapped(model, context, options) as AsyncIterable<unknown>;
-    const results: unknown[] = [];
-
-    for await (const chunk of stream) {
-      results.push(chunk);
-    }
-
-    expect(results).toHaveLength(3);
-    expect(results).toEqual(chunks);
-  });
-
-  it("handles stream with delays between chunks", async () => {
-    vi.useFakeTimers();
-    // Create a stream with small delays
-    const delayedStream: AsyncIterable<{ text: string }> = {
-      [Symbol.asyncIterator]() {
-        let count = 0;
-        return {
-          async next() {
-            if (count < 3) {
-              await new Promise((r) => {
-                setTimeout(r, 10);
-              }); // 10ms delay
-              return { done: false, value: { text: String(count++) } };
-            }
-            return { done: true, value: undefined };
-          },
+  it.each([
+    { event: "acceptance", firstEventTimeoutMs: 50 },
+    { event: "activity", firstEventTimeoutMs: 50 },
+    { event: "acceptance", firstEventTimeoutMs: 200 },
+    { event: "activity", firstEventTimeoutMs: 200 },
+  ] as const)(
+    "guards a pending factory after $event with a $firstEventTimeoutMs ms creation budget",
+    async ({ event, firstEventTimeoutMs }) => {
+      const timers = vi.spyOn(globalThis, "setTimeout");
+      for (const scope of ["creation-and-gaps", "creation-only"] as const) {
+        timers.mockClear();
+        const caller = new AbortController();
+        const created = createDeferred<AssistantMessageEventStream>();
+        const source = createAssistantMessageEventStream();
+        const onIdleTimeout = vi.fn();
+        let requestSignal: AbortSignal | undefined;
+        let accept: () => void | Promise<void> = () => {};
+        const baseFn: StreamFn = (_model, _context, options) => {
+          requestSignal = options?.signal;
+          accept = () =>
+            event === "activity"
+              ? notifyLlmRequestActivity(requestSignal)
+              : notifyProviderStreamOpened({ options, cancelStream: () => {} });
+          return created.promise;
         };
-      },
-    };
-
-    const baseFn = vi.fn().mockReturnValue(delayedStream);
-    const wrapped = streamWithIdleTimeout(baseFn, 100); // 100ms timeout - should be enough
-
-    const model = {} as Parameters<typeof baseFn>[0];
-    const context = {} as Parameters<typeof baseFn>[1];
-    const options = {} as Parameters<typeof baseFn>[2];
-
-    const stream = wrapped(model, context, options) as AsyncIterable<{ text: string }>;
-    const results: { text: string }[] = [];
-
-    const collect = (async () => {
-      for await (const chunk of stream) {
-        results.push(chunk);
+        const options: NonNullable<Parameters<StreamFn>[2]> & FirstStreamEventInternalOptions = {
+          signal: caller.signal,
+          firstEventTimeoutMs,
+        };
+        const opening = Promise.resolve(
+          openStream(baseFn, onIdleTimeout, { scope }, options),
+        ).catch((error: unknown) => error);
+        try {
+          await vi.advanceTimersByTimeAsync(20);
+          await accept();
+          expect(timers).toHaveBeenCalledTimes(
+            scope === "creation-and-gaps" && firstEventTimeoutMs !== 50 ? 2 : 1,
+          );
+          await vi.advanceTimersByTimeAsync(49);
+          expect(onIdleTimeout).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(1);
+          if (scope === "creation-and-gaps") {
+            expect(onIdleTimeout).toHaveBeenCalledOnce();
+            expect(await opening).toBe(onIdleTimeout.mock.calls[0]?.[0]);
+            expect(requestSignal?.aborted).toBe(true);
+          } else {
+            await vi.advanceTimersByTimeAsync(500);
+            expect(onIdleTimeout).not.toHaveBeenCalled();
+            expect(requestSignal?.aborted).toBe(false);
+            created.resolve(source);
+            expect(await opening).toBe(source);
+          }
+        } finally {
+          caller.abort();
+          source.end(makeAgentAssistantMessage({ content: [], stopReason: "aborted" }));
+          created.resolve(source);
+          await opening;
+        }
       }
-    })();
+    },
+  );
 
-    for (let i = 0; i < 3; i++) {
-      await vi.advanceTimersByTimeAsync(10);
+  it.each([false, true])(
+    "keeps the accepted deadline until the iterator watchdog takes over (consume: %s)",
+    async (consume) => {
+      const created = createDeferred<AssistantMessageEventStream>();
+      const source = createAssistantMessageEventStream();
+      const onIdleTimeout = vi.fn();
+      const baseFn: StreamFn = (_model, _context, options) => {
+        notifyLlmRequestActivity(options?.signal);
+        return created.promise;
+      };
+      const opening = openStream(baseFn, onIdleTimeout);
+      await vi.advanceTimersByTimeAsync(20);
+      created.resolve(source);
+      const stream = await opening;
+      const iterator = stream[Symbol.asyncIterator]();
+      try {
+        await vi.advanceTimersByTimeAsync(29);
+        expect(onIdleTimeout).not.toHaveBeenCalled();
+        const next = consume ? iterator.next().catch((error: unknown) => error) : undefined;
+        if (consume) {
+          await vi.advanceTimersByTimeAsync(49);
+          expect(onIdleTimeout).not.toHaveBeenCalled();
+        }
+        await vi.advanceTimersByTimeAsync(1);
+        expect(onIdleTimeout).toHaveBeenCalledOnce();
+        const outcome = next ?? iterator.next().catch((error: unknown) => error);
+        expect(await outcome).toBe(onIdleTimeout.mock.calls[0]?.[0]);
+      } finally {
+        source.end(makeAgentAssistantMessage({ content: [], stopReason: "aborted" }));
+        await iterator.return?.();
+      }
+      await vi.advanceTimersByTimeAsync(500);
+      expect(onIdleTimeout).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("keeps one local creation deadline when an async producer returns before headers", async () => {
+    const created = createDeferred<AssistantMessageEventStream>();
+    const source = createAssistantMessageEventStream();
+    const onIdleTimeout = vi.fn();
+    const baseFn: StreamFn = () => created.promise;
+    const opening = openStream(baseFn, onIdleTimeout, { scope: "creation-only" });
+    await vi.advanceTimersByTimeAsync(40);
+    created.resolve(source);
+    const stream = await opening;
+    const next = stream[Symbol.asyncIterator]()
+      .next()
+      .catch((error: unknown) => error);
+    try {
+      await vi.advanceTimersByTimeAsync(9);
+      expect(onIdleTimeout).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onIdleTimeout).toHaveBeenCalledOnce();
+      expect(await next).toBe(onIdleTimeout.mock.calls[0]?.[0]);
+    } finally {
+      source.end(makeAgentAssistantMessage({ content: [], stopReason: "aborted" }));
+      await next;
     }
-    await collect;
-
-    expect(results).toHaveLength(3);
   });
 
-  it("calls timeout hook on idle timeout", async () => {
-    vi.useFakeTimers();
-    const slowStream = createNeverYieldingStream();
-    const baseFn = vi.fn().mockReturnValue(slowStream);
-    const onIdleTimeout = vi.fn();
-    const wrapped = streamWithIdleTimeout(baseFn, 50, onIdleTimeout); // 50ms timeout
+  it("records model progress only for content-bearing activity", async () => {
+    const diagnosticsEnabled = areDiagnosticsEnabledForProcess();
+    setDiagnosticsEnabledForProcess(true);
+    const ref = { sessionId: TEST_RUN, runId: TEST_RUN };
+    markDiagnosticEmbeddedRunStarted(ref);
+    const watched = sourceFixture(createAssistantMessageEventStream(), { runId: TEST_RUN });
+    const iterator = (await watched.stream)[Symbol.asyncIterator]();
+    try {
+      await vi.advanceTimersByTimeAsync(40);
+      notifyLlmRequestActivity(watched.signal(), false);
+      expect(getDiagnosticSessionActivitySnapshot(ref).lastProgressReason).toBe(
+        "embedded_run:started",
+      );
+      notifyLlmRequestActivity(watched.signal(), true);
+      expect(getDiagnosticSessionActivitySnapshot(ref)).toMatchObject({
+        lastProgressAgeMs: 0,
+        lastProgressReason: "model_call:stream_progress",
+      });
+    } finally {
+      await iterator.return?.();
+      resetDiagnosticRunActivityForTest();
+      setDiagnosticsEnabledForProcess(diagnosticsEnabled);
+    }
+  });
 
-    const model = {} as Parameters<typeof baseFn>[0];
-    const context = {} as Parameters<typeof baseFn>[1];
-    const options = {} as Parameters<typeof baseFn>[2];
-
-    const stream = wrapped(model, context, options) as AsyncIterable<unknown>;
+  it("resets idle timer on tool activity", async () => {
+    const baseFn: StreamFn = vi.fn((_model, _context, options) => {
+      const stream = createAssistantMessageEventStream();
+      notifyLlmRequestActivity(options?.signal, false);
+      setTimeout(() => stream.push(textDelta("done")), 90);
+      return stream;
+    });
+    const stream = await openStream(baseFn, undefined, { runId: TEST_RUN });
     const iterator = stream[Symbol.asyncIterator]();
+    const next = iterator.next();
 
+    setTimeout(() => notifyToolActivity(TEST_RUN), 30);
+    setTimeout(() => notifyToolActivity(TEST_RUN), 60);
+    await expectDelta(next, 90, "done");
+    await iterator.return?.();
+  });
+
+  it("bounds a silent model stream while an unresolved tool keeps sending heartbeats", async () => {
+    const source = createAssistantMessageEventStream();
+    const operation = createDeferred();
+    const onTimeout = vi.fn();
+    const beginRequest = vi.fn<SessionControllerWatchdogAttempt["beginRequest"]>(() => () => {});
+    let requestSignal: AbortSignal | undefined;
+    const startedAt = Date.now();
+    const stream = await streamWithIdleTimeout(
+      (_model, _context, options) => {
+        requestSignal = options?.signal;
+        notifyLlmRequestActivity(requestSignal, false);
+        return source;
+      },
+      120_000,
+      onTimeout,
+      { runId: TEST_RUN, watchdogAttempt: { beginRequest } },
+    )({} as Parameters<StreamFn>[0], { messages: [] });
+    const iterator = stream[Symbol.asyncIterator]();
     const next = iterator.next().catch((error: unknown) => error);
-    await vi.advanceTimersByTimeAsync(50);
-    const error = await next;
+    const tool = withEmbeddedAttemptToolActivity(TEST_RUN, () => operation.promise);
+    try {
+      await vi.advanceTimersByTimeAsync(239_999);
+      expect(onTimeout).not.toHaveBeenCalled();
+      const watchdogDeadline = beginRequest.mock.calls[0]?.[0].deadlineAtMs;
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onTimeout).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          name: "LlmNoProgressError",
+          message: "LLM idle timeout (240s): no model progress",
+        }),
+      );
+      expect(watchdogDeadline).toBe(startedAt + 240_000 + SESSION_WATCHDOG_WARNING_MS);
+      expect(requestSignal?.aborted).toBe(true);
+      expect(await next).toBe(onTimeout.mock.calls[0]?.[0]);
+    } finally {
+      operation.resolve();
+      await tool;
+      source.end(makeAgentAssistantMessage({ content: [], stopReason: "aborted" }));
+      await next;
+      await iterator.return?.();
+    }
+  });
 
-    // Verify the error message is preserved
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toMatch(/LLM idle timeout/);
-    expect(onIdleTimeout).toHaveBeenCalledTimes(1);
-    const [timeoutError] = onIdleTimeout.mock.calls.at(0) ?? [];
-    expect(timeoutError).toBeInstanceOf(Error);
-    expect((timeoutError as Error).message).toMatch(/LLM idle timeout/);
+  it.each(["structural", "notified", "skew"] as const)(
+    "restores the full idle budget after pre-stream tool activity (%s)",
+    async (progress) => {
+      const chunks =
+        progress !== "notified"
+          ? ([
+              [10, "first"],
+              [55, "second"],
+              [100, "third"],
+              [145, "fourth"],
+            ] as const)
+          : ([[80, "late"]] as const);
+      // The stale timestamp must be consumed once, not shorten later budgets.
+      vi.advanceTimersByTime(1);
+      notifyToolActivity(TEST_RUN);
+      vi.advanceTimersByTime(20);
+      if (progress === "skew") {
+        vi.setSystemTime(Date.now() + 29);
+      }
+      const source = createAssistantMessageEventStream();
+      for (const [delay, delta] of chunks) {
+        setTimeout(() => source.push(textDelta(delta)), delay);
+      }
+      const watched = sourceFixture(source, { runId: TEST_RUN });
+      const iterator = (await watched.stream)[Symbol.asyncIterator]();
+      if (progress === "notified") {
+        const next = iterator.next();
+        setTimeout(() => notifyLlmRequestActivity(watched.signal()), 20);
+        setTimeout(() => notifyLlmRequestActivity(watched.signal()), 40);
+        await expectDelta(next, 80, "late");
+      } else {
+        await expectDelta(iterator.next(), 10, "first");
+        // Structural yields remain progress beyond the original two idle windows.
+        for (const delta of ["second", "third", "fourth"]) {
+          await expectDelta(iterator.next(), 45, delta);
+        }
+      }
+      await iterator.return?.();
+    },
+  );
+});
+
+function structuralStream(
+  next: () => Promise<IteratorResult<AssistantMessageEvent>>,
+): Awaited<ReturnType<StreamFn>> {
+  return {
+    result: () => new Promise<AssistantMessage>(() => {}),
+    [Symbol.asyncIterator]: () => ({ next }),
+  };
+}
+
+function createNeverYieldingStream(signal?: AbortSignal) {
+  return structuralStream(
+    () =>
+      new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("provider abort")), {
+          once: true,
+        });
+      }),
+  );
+}
+
+describe("streamWithIdleTimeout caller cancellation", () => {
+  it.for<{
+    phase: "iterator" | "factory";
+    honorsAbort?: boolean;
+    returning?: boolean;
+    alreadyAborted?: boolean;
+    accepted?: boolean;
+  }>([
+    { phase: "iterator", honorsAbort: false },
+    { phase: "iterator", honorsAbort: true },
+    { phase: "iterator", returning: true },
+    { phase: "factory" },
+    { phase: "factory", alreadyAborted: true },
+    { phase: "factory", accepted: true },
+  ])(
+    "preempts $phase ($honorsAbort, returning: $returning, aborted: $alreadyAborted, accepted: $accepted)",
+    async ({ phase, honorsAbort, returning, alreadyAborted, accepted }) => {
+      const caller = new AbortController();
+      const callerReason = new Error("caller cancelled");
+      if (alreadyAborted) {
+        caller.abort(callerReason);
+      }
+      const watched = sourceFixture(
+        (_model, _context, options) => {
+          if (phase === "iterator") {
+            return createNeverYieldingStream(honorsAbort ? options?.signal : undefined);
+          }
+          return options?.signal?.aborted
+            ? Promise.reject(new Error("provider rejected cancelled setup"))
+            : new Promise<AssistantMessageEventStream>(() => {});
+        },
+        undefined,
+        { signal: caller.signal },
+      );
+      const outcomes: Promise<unknown>[] = [];
+      const observe = (outcome: Promise<unknown>) => outcome.catch((error: unknown) => error);
+      if (phase === "iterator") {
+        const iterator = (await watched.stream)[Symbol.asyncIterator]();
+        outcomes.push(observe(iterator.next()), observe(iterator.next()));
+        if (returning) {
+          await iterator.return?.();
+        }
+      } else {
+        outcomes.push(observe(Promise.resolve(watched.stream)));
+        if (accepted) {
+          await vi.advanceTimersByTimeAsync(20);
+          notifyLlmRequestActivity(watched.signal());
+        }
+      }
+      caller.abort(callerReason);
+      for (const outcome of outcomes) {
+        await expect(outcome).resolves.toMatchObject({
+          name: "AbortError",
+          message: callerReason.message,
+          cause: callerReason,
+        });
+      }
+      await vi.advanceTimersByTimeAsync(50);
+      expect(watched.signal()?.reason).toBe(returning ? undefined : callerReason);
+      expect(watched.onTimeout).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([undefined, new Error("provider failed"), "provider failed"])(
+    "preserves provider error mapping (%s)",
+    async (failure) => {
+      const caller = new AbortController();
+      // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Providers can reject with non-Error payloads.
+      const source = structuralStream(() => Promise.reject(failure));
+      const watched = sourceFixture(source, undefined, { signal: caller.signal });
+      const stream = await watched.stream;
+      const error = await stream[Symbol.asyncIterator]()
+        .next()
+        .catch((value: unknown) => value);
+      expect(error).toBeInstanceOf(Error);
+      if (failure instanceof Error) {
+        expect(error).toBe(failure);
+      } else {
+        expect(error).toMatchObject({
+          message: typeof failure === "string" ? failure : "Non-Error rejection",
+        });
+      }
+    },
+  );
+});
+
+describe("streamWithIdleTimeout parked consumer", () => {
+  it("preserves argument fragments when the producer completes while the consumer is parked", async () => {
+    const source = createAssistantMessageEventStream();
+    const message: AssistantMessage = makeAgentAssistantMessage({
+      content: [{ type: "toolCall", id: "call_read", name: "read", arguments: {} }],
+      api: "openai-chatgpt-responses",
+      stopReason: "toolUse",
+    });
+    // Match attempt-stream's production order: repair inside the watchdog.
+    const watched = sourceFixture(
+      source,
+      undefined,
+      undefined,
+      wrapStreamFnRepairMalformedToolCallArguments,
+    );
+    const stream = await watched.stream;
+    const iterator = stream[Symbol.asyncIterator]();
+    source.push({
+      type: "toolcall_delta",
+      contentIndex: 0,
+      delta: '.functions.read:0 {"path":"',
+      partial: message,
+    });
+    await expect(iterator.next()).resolves.toMatchObject({ value: { type: "toolcall_delta" } });
+
+    // Finish the producer between fragments, while the consumer handles the prefix.
+    source.push({ type: "toolcall_delta", contentIndex: 0, delta: 'safe.txt"}', partial: message });
+    source.push({
+      type: "toolcall_end",
+      contentIndex: 0,
+      toolCall: { type: "toolCall", id: "call_read", name: "read", arguments: {} },
+      partial: message,
+    });
+    source.push({ type: "done", reason: "toolUse", message });
+    source.end();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(watched.onTimeout).not.toHaveBeenCalled();
+    expect(watched.signal()?.aborted).toBe(false);
+
+    await expect(iterator.next()).resolves.toMatchObject({ value: { type: "toolcall_delta" } });
+    await expect(iterator.next()).resolves.toMatchObject({
+      value: { type: "toolcall_end", toolCall: { arguments: { path: "safe.txt" } } },
+    });
+    await expect(iterator.next()).resolves.toMatchObject({ value: { type: "done" } });
+    await expect(iterator.next()).resolves.toEqual({ done: true, value: undefined });
+    await expect(stream.result()).resolves.toMatchObject({
+      content: [{ arguments: { path: "safe.txt" } }],
+    });
+  });
+
+  it("does not abort a completed structural stream while the consumer is parked", async () => {
+    const watched = sourceFixture(() => {
+      const stream = createAssistantMessageEventStream();
+      stream.push(textDelta("first"));
+      setTimeout(() => {
+        stream.push({
+          type: "done",
+          reason: "stop",
+          message: makeAgentAssistantMessage({
+            content: [{ type: "text", text: "first" }],
+          }),
+        });
+        stream.end();
+      }, 10);
+      return {
+        result: () => stream.result(),
+        [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
+      };
+    });
+    const iterator = (await watched.stream)[Symbol.asyncIterator]();
+    await expect(iterator.next()).resolves.toMatchObject({ done: false });
+
+    // Producer finishes while the consumer has not drained the terminal event.
+    await vi.advanceTimersByTimeAsync(500);
+    expect(watched.onTimeout).not.toHaveBeenCalled();
+    expect(watched.signal()?.aborted).toBe(false);
+    await expect(iterator.next()).resolves.toMatchObject({
+      done: false,
+      value: { type: "done" },
+    });
+    await expect(iterator.next()).resolves.toEqual({ done: true, value: undefined });
   });
 });
 
-function toLintErrorObject(value: unknown, fallbackMessage: string): Error {
-  // Abort reasons can be arbitrary values; normalize them into Error objects
-  // so rejection assertions and provider wrappers see a stable shape.
-  if (value instanceof Error) {
-    return value;
-  }
-  if (typeof value === "string") {
-    return new Error(value);
-  }
-  const error = new Error(fallbackMessage, { cause: value });
-  if ((typeof value === "object" && value !== null) || typeof value === "function") {
-    Object.assign(error, value);
-  }
-  return error;
-}
+it.each([
+  { scope: "creation-and-gaps", terminal: false },
+  { scope: "creation-only", terminal: false },
+  { scope: "creation-and-gaps", terminal: true },
+] as const)(
+  "bounds restart consumption without dropping timely terminals ($scope, terminal=$terminal)",
+  async ({ scope, terminal }) => {
+    const caller = new AbortController();
+    const source = createAssistantMessageEventStream();
+    const timedOut = vi.fn();
+    const work = new AsyncWorkScope();
+    const stream = await work.run(() =>
+      streamWithIdleTimeout(() => source, 300_000, timedOut, { scope })(
+        {} as Parameters<StreamFn>[0],
+        {} as Parameters<StreamFn>[1],
+        { signal: caller.signal },
+      ),
+    );
+    const iterator = stream[Symbol.asyncIterator]();
+    let outcome: unknown;
+    let pending = iterator.next().catch((error: unknown) => {
+      outcome = error;
+    });
+    const reason = createAgentRunRestartAbortError();
+    try {
+      caller.abort(reason);
+      await vi.advanceTimersByTimeAsync(200);
+      source.push(textDelta("late chunk"));
+      await pending;
+      if (terminal) {
+        const error = makeAgentAssistantMessage({
+          content: [{ type: "text", text: "partial" }],
+          stopReason: "aborted",
+        });
+        source.push({ type: "error", reason: "aborted", error });
+        // The producer finished in budget; a parked consumer may read it later.
+        await vi.advanceTimersByTimeAsync(250);
+        await expect(iterator.next()).resolves.toMatchObject({ value: { error } });
+        return;
+      }
+      pending = iterator.next().catch((error: unknown) => {
+        outcome = error;
+      });
+      await vi.advanceTimersByTimeAsync(49);
+      expect(outcome).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(outcome).toMatchObject({ name: "AbortError", cause: reason });
+      expect(timedOut).not.toHaveBeenCalled();
+      // Caller preemption cannot release possibly write-capable producer cleanup.
+      expect(work.hasPendingWork).toBe(true);
+    } finally {
+      source.end(makeAgentAssistantMessage({ content: [], stopReason: "aborted" }));
+      await pending;
+      await iterator.return?.();
+      await work.drain();
+      expect(work.hasPendingWork).toBe(false);
+    }
+  },
+);

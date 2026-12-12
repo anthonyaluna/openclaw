@@ -1,28 +1,54 @@
-// Operator approval runtime token.
-// Provides a process-local loopback token for approval helper clients.
-import { randomBytes, timingSafeEqual } from "node:crypto";
+// Uses an existing local socket token when available, with a process-local fallback.
+import { createHmac, randomBytes } from "node:crypto";
+import { readExecApprovalsSocket } from "../infra/exec-approvals-socket.js";
+import { safeEqualSecret } from "../security/secret-equal.js";
 
-let approvalRuntimeToken: string | null = null;
+const APPROVAL_RUNTIME_TOKEN_CONTEXT = "openclaw:gateway-approval-runtime-token:v1";
+
+let fallbackApprovalRuntimeToken: string | null = null;
+
+function deriveApprovalRuntimeToken(socketToken: string): string {
+  return createHmac("sha256", socketToken)
+    .update(APPROVAL_RUNTIME_TOKEN_CONTEXT)
+    .digest("base64url");
+}
+
+async function readSharedApprovalRuntimeToken(): Promise<string | null> {
+  const token = (await readExecApprovalsSocket())?.socket_token?.trim();
+  return token ? deriveApprovalRuntimeToken(token) : null;
+}
+
+function getFallbackApprovalRuntimeToken(): string {
+  fallbackApprovalRuntimeToken ??= randomBytes(32).toString("base64url");
+  return fallbackApprovalRuntimeToken;
+}
 
 /**
- * Returns the process-local token used to authorize loopback operator-approval clients.
+ * Returns the token used to authorize local operator-approval clients.
  */
-export function getOperatorApprovalRuntimeToken(): string {
-  approvalRuntimeToken ??= randomBytes(32).toString("base64url");
-  return approvalRuntimeToken;
+export async function getOperatorApprovalRuntimeToken(): Promise<string> {
+  const sharedToken = await readSharedApprovalRuntimeToken();
+  if (sharedToken) {
+    return sharedToken;
+  }
+  return getFallbackApprovalRuntimeToken();
 }
 
 /**
  * Validates a presented loopback approval token without accepting empty or partial matches.
  */
-export function isOperatorApprovalRuntimeToken(value: string | null | undefined): boolean {
+export async function isOperatorApprovalRuntimeToken(
+  value: string | null | undefined,
+): Promise<boolean> {
   const token = value?.trim();
   if (!token) {
     return false;
   }
-  const expected = getOperatorApprovalRuntimeToken();
-  const tokenBytes = Buffer.from(token);
-  const expectedBytes = Buffer.from(expected);
-  // timingSafeEqual requires equal lengths; keep length rejection explicit instead of catching.
-  return tokenBytes.length === expectedBytes.length && timingSafeEqual(tokenBytes, expectedBytes);
+  const sharedToken = await readSharedApprovalRuntimeToken();
+  if (safeEqualSecret(token, sharedToken)) {
+    return true;
+  }
+  const fallbackToken =
+    fallbackApprovalRuntimeToken ?? (sharedToken ? null : getFallbackApprovalRuntimeToken());
+  return safeEqualSecret(token, fallbackToken);
 }

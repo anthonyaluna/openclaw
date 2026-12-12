@@ -1,5 +1,4 @@
 /**
- * Message-provider tool filtering.
  * Channels can restrict tool names after runtime assembly when the active
  * transport cannot safely render or execute a class of tools.
  */
@@ -11,29 +10,34 @@ const TOOL_DENY_BY_MESSAGE_PROVIDER: Readonly<Record<string, readonly string[]>>
 };
 
 const TOOL_ALLOW_BY_MESSAGE_PROVIDER: Readonly<Record<string, readonly string[]>> = {
-  node: ["canvas", "image", "pdf", "tts", "web_fetch", "web_search"],
+  node: ["canvas", "pdf", "tts", "view_image", "web_fetch", "web_search"],
 };
 
-/** Filters tool names by the active message-provider allow/deny policy. */
-export function filterToolNamesByMessageProvider(
-  toolNames: readonly string[],
-  messageProvider?: string,
-): string[] {
+/** True when the provider restricts tools, whether or not it is also a delivery channel. */
+export function isToolPolicyMessageProvider(messageProvider: string | undefined): boolean {
+  const normalizedProvider = normalizeOptionalLowercaseString(messageProvider);
+  return (
+    normalizedProvider !== undefined &&
+    (Object.hasOwn(TOOL_DENY_BY_MESSAGE_PROVIDER, normalizedProvider) ||
+      Object.hasOwn(TOOL_ALLOW_BY_MESSAGE_PROVIDER, normalizedProvider))
+  );
+}
+
+/**
+ * True when a provider's allowlist removes the tool by design rather than by an
+ * operator's policy. Callers that diagnose a missing tool use this to stay quiet about
+ * transports that were never meant to carry it.
+ */
+export function messageProviderExcludesTool(
+  messageProvider: string | undefined,
+  toolName: string,
+): boolean {
   const normalizedProvider = normalizeOptionalLowercaseString(messageProvider);
   if (!normalizedProvider) {
-    return [...toolNames];
+    return false;
   }
   const allowedTools = TOOL_ALLOW_BY_MESSAGE_PROVIDER[normalizedProvider];
-  if (allowedTools && allowedTools.length > 0) {
-    const allowedSet = new Set(allowedTools);
-    return toolNames.filter((toolName) => allowedSet.has(toolName));
-  }
-  const deniedTools = TOOL_DENY_BY_MESSAGE_PROVIDER[normalizedProvider];
-  if (!deniedTools || deniedTools.length === 0) {
-    return [...toolNames];
-  }
-  const deniedSet = new Set(deniedTools);
-  return toolNames.filter((toolName) => !deniedSet.has(toolName));
+  return allowedTools !== undefined && allowedTools.length > 0 && !allowedTools.includes(toolName);
 }
 
 /** Applies message-provider filtering while preserving duplicate tool entries. */
@@ -41,22 +45,19 @@ export function filterToolsByMessageProvider<TTool extends { name: string }>(
   tools: readonly TTool[],
   messageProvider?: string,
 ): TTool[] {
-  const filteredToolNames = filterToolNamesByMessageProvider(
-    tools.map((tool) => tool.name),
-    messageProvider,
-  );
-  const remainingCounts = new Map<string, number>();
-  for (const toolName of filteredToolNames) {
-    remainingCounts.set(toolName, (remainingCounts.get(toolName) ?? 0) + 1);
+  const normalizedProvider = normalizeOptionalLowercaseString(messageProvider);
+  if (!normalizedProvider) {
+    return [...tools];
   }
-  return tools.filter((tool) => {
-    // Counted matching preserves the original order and duplicate instances
-    // after name-level policy filtering.
-    const remaining = remainingCounts.get(tool.name) ?? 0;
-    if (remaining <= 0) {
-      return false;
-    }
-    remainingCounts.set(tool.name, remaining - 1);
-    return true;
-  });
+  const allowedTools = TOOL_ALLOW_BY_MESSAGE_PROVIDER[normalizedProvider];
+  if (allowedTools && allowedTools.length > 0) {
+    const allowedSet = new Set(allowedTools);
+    return tools.filter((tool) => allowedSet.has(tool.name));
+  }
+  const deniedTools = TOOL_DENY_BY_MESSAGE_PROVIDER[normalizedProvider];
+  if (!deniedTools || deniedTools.length === 0) {
+    return [...tools];
+  }
+  const deniedSet = new Set(deniedTools);
+  return tools.filter((tool) => !deniedSet.has(tool.name));
 }

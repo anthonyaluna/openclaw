@@ -1,28 +1,27 @@
-/**
- * Auth-profile doctor copy tests.
- * Covers provider-specific repair hints without invoking real auth flows.
- */
-import { beforeAll, describe, expect, it } from "vitest";
-import { formatAuthDoctorHint } from "./auth-profiles/doctor.js";
-import type { AuthProfileStore } from "./auth-profiles/types.js";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ProviderPlugin } from "../plugins/types.js";
 
-const EMPTY_STORE: AuthProfileStore = {
-  version: 1,
-  profiles: {},
-};
+const { buildAuthDoctorHint, withProviderRuntimePlugin } = vi.hoisted(() => ({
+  buildAuthDoctorHint: vi.fn(),
+  withProviderRuntimePlugin: vi.fn(),
+}));
+
+// mock-isolation: Exercise hint selection without discovering the host's installed providers.
+vi.mock("../plugins/provider-hook-runtime.js", () => ({
+  withProviderRuntimePlugin,
+}));
+
+import { formatAuthDoctorHint } from "./auth-profiles/doctor.js";
 
 describe("formatAuthDoctorHint", () => {
-  let restoredQwenHint: string;
-
-  beforeAll(async () => {
-    restoredQwenHint = await formatAuthDoctorHint({
-      store: EMPTY_STORE,
-      provider: "qwen-portal",
-    });
-  });
-
-  it("does not report restored qwen portal auth as removed", () => {
-    expect(restoredQwenHint).toBe("");
+  beforeEach(() => {
+    buildAuthDoctorHint.mockReset().mockResolvedValue(undefined);
+    withProviderRuntimePlugin
+      .mockReset()
+      .mockImplementation(
+        async <T>(_params: unknown, run: (provider: ProviderPlugin) => Promise<T>) =>
+          run({ id: "demo", label: "Demo", auth: [], buildAuthDoctorHint }),
+      );
   });
 
   it("guides legacy qwen portal oauth profiles to re-authenticate", async () => {
@@ -44,7 +43,20 @@ describe("formatAuthDoctorHint", () => {
     });
 
     expect(hint).toBe(
-      "Legacy Qwen Portal OAuth profiles are not refreshable. Re-authenticate with a current portal token: openclaw onboard --auth-choice qwen-oauth.",
+      "Legacy Qwen Portal OAuth profiles are not refreshable. Re-authenticate with a current Qwen API key: openclaw onboard --auth-choice qwen-api-key.",
     );
+    expect(withProviderRuntimePlugin).not.toHaveBeenCalled();
+  });
+
+  it("delegates other provider hints to the provider plugin", async () => {
+    buildAuthDoctorHint.mockResolvedValueOnce("Provider-owned repair");
+
+    await expect(
+      formatAuthDoctorHint({
+        store: { version: 1, profiles: {} },
+        provider: "demo",
+      }),
+    ).resolves.toBe("Provider-owned repair");
+    expect(buildAuthDoctorHint).toHaveBeenCalledOnce();
   });
 });

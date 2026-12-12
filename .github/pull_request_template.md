@@ -1,132 +1,65 @@
-## Summary
-
-What problem does this PR solve?
-
-
-Why does this matter now?
-
-
-What is the intended outcome?
-
-
-What is intentionally out of scope?
-
-
-What does success look like?
-
-
-What should reviewers focus on?
-
-<details>
-<summary>Summary guidance</summary>
-
-This PR description is the contributor's durable explanation of the change. Write it for human maintainers first; ClawSweeper and Barnacle use the same text to understand intent, proof, risk, and current review state.
-
-Describe the intent and outcome in 2-5 bullets. Avoid restating the diff; reviewers and bots can read the changed files.
-
-If this PR fixes a plugin beta-release blocker, title it `fix(<plugin-id>): beta blocker - <summary>` and link the matching `Beta blocker: <plugin-name> - <summary>` issue labeled `beta-blocker`. Contributors cannot label PRs, so the title is the PR-side signal for maintainers and automation.
-
-</details>
-
-## Linked context
-
-Which issue does this close?
-
-Closes #
-
-Which issues, PRs, or discussions are related?
-
-Related #
-
-Was this requested by a maintainer or owner?
-
-<details>
-<summary>Linked context guidance</summary>
-
-Link the issue, PR, discussion, maintainer request, or owner request that explains why this PR should exist. Maintainer context helps reviewers and automation distinguish intended work from drive-by churn.
-
-</details>
-
-## Real behavior proof (required for external PRs)
-
-- Behavior or issue addressed:
-- Real environment tested:
-- Exact steps or command run after this patch:
-- Evidence after fix (screenshot, recording, terminal capture, console output, redacted runtime log, linked artifact, or copied live output):
-- Observed result after fix:
-- What was not tested:
-- Proof limitations or environment constraints:
-- Before evidence (optional but encouraged):
-
-<details>
-<summary>Real behavior proof guidance</summary>
-
-External contributors must show after-fix evidence from a real OpenClaw setup. Unit tests, mocks, lint, typechecks, snapshots, and CI are supplemental only.
-
-Screenshots are encouraged even for CLI, console, text, or log changes. Terminal screenshots, copied live output, redacted runtime logs, recordings, and linked artifacts count.
-
-If your environment cannot produce the ideal proof, explain that under `Proof limitations or environment constraints` so reviewers and ClawSweeper can direct the next step properly.
-
-Be mindful of private information like IP addresses, API keys, phone numbers, non-public endpoints, or other private details when providing evidence.
-
-</details>
-
-## Tests and validation
-
-Which commands did you run?
-
-
-What regression coverage was added or updated?
-
-
-What failed before this fix, if known?
-
-
-If no test was added, why not?
-
-<details>
-<summary>Testing guidance</summary>
-
-List focused commands, not every incidental check. CI is useful support, but external PRs still need real behavior proof above when behavior changes.
-
-</details>
-
-## Risk checklist
-
-Did user-visible behavior change? (`Yes/No`)
-
-
-Did config, environment, or migration behavior change? (`Yes/No`)
-
-
-Did security, auth, secrets, network, or tool execution behavior change? (`Yes/No`)
-
-
-What is the highest-risk area?
-
-
-How is that risk mitigated?
-
-<details>
-<summary>Risk guidance</summary>
-
-Use this for author judgment that is not obvious from the diff. ClawSweeper can see touched files, but it cannot know which behavior you think is risky, why the risk is acceptable, or what mitigation reviewers should verify.
-
-</details>
-
-## Current review state
-
-What is the next action?
-
-
-What is still waiting on author, maintainer, CI, or external proof?
-
-
-Which bot or reviewer comments were addressed?
-
-<details>
-<summary>Review state guidance</summary>
-
-Keep this as the durable state for review progress. If useful information appears in comments, fold the current next action or blocker back here so maintainers and ClawSweeper do not need to reconstruct state from comment history.
-
-</details>
+<!--
+Optional linked context:
+Add a visible `Closes #<issue-number>` or `Related: #<issue-number>` line
+below this comment.
+
+Write for someone who uses OpenClaw but has not read the code. The title and
+opening problem statement should make sense without the diff or linked issue.
+
+Required PR title:
+type: <what changes for the person affected>
+Types: feat, fix, improve, refactor, docs, chore.
+Use a parenthesized scope only when it helps that reader.
+
+Name the affected task and the symptom or outcome, not the implementation:
+Good: fix: keep automations running when you open another chat
+Bad: fix(cron): guard missing session IDs during authority restoration
+Good: fix: let users sign in again after their session expires
+Bad: fix(auth): add a null check to the token refresh handler
+
+For internal-only work, name the actual developer or operator workflow affected.
+
+For fork branch edits, follow CONTRIBUTING.md.
+-->
+
+## What Problem This Solves
+
+<!--
+Describe the concrete user, product, or operational problem.
+What prompted this PR? Write for a reviewer who wasn't there. If a report or
+incident led to the change, give just enough of the example to explain what
+someone was trying to do, what happened instead, and why that mattered. For a
+feature or preventive change, name the task or risk that motivated it without
+presenting a possible failure as something that already happened.
+
+Good: "I asked the agent to run a command I'd just tested in my terminal. It
+quoted an earlier CLI error as its reason for declining, so I never got to see
+whether the same command worked from the agent's shell."
+Too vague: "The CLI error can lead to unintended behavior."
+-->
+
+## User Impact
+
+<!--
+What can the affected person do or expect after this change? Name any required
+action and material risk, including breaking changes or migrations. For internal
+work, describe the workflow outcome and say when there is no user-visible change.
+-->
+
+## Why This Change Was Made
+
+<!--
+Why address the problem this way? Explain the decision the diff can't show.
+For example, why remove the instructions from an error but keep the check that
+refused the call? Mention an alternative only if it helps explain that choice.
+-->
+
+## Evidence
+
+<!--
+Say what you checked, what you observed, and what remains unknown. If you did
+not exercise the affected behavior, say so. Report inspection, focused tests,
+and CI only for what they showed; a planned check is not a result. Keep gaps
+visible and link long output. For visual changes, follow the PR visual-proof standard:
+https://github.com/openclaw/openclaw/blob/main/.agents/skills/openclaw-pr-maintainer/references/media.md#pr-visual-proof
+-->

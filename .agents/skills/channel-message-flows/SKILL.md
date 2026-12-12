@@ -1,44 +1,41 @@
 ---
 name: channel-message-flows
-description: "Use when previewing local channel message flow fixtures."
+description: "Verify Telegram draft and final delivery sequencing in QA Lab with QA Channel or Crabline Telegram."
 ---
 
 # Channel Message Flows
 
-Use this from the OpenClaw repo root to send canned channel preview flows while iterating on message UX. These are real sends/edits/deletes against the configured channel target.
+## QA Scenario
 
-## Telegram
-
-Native Telegram `sendMessageDraft` tool progress, then a final answer:
+From the repository root, run the shared draft/final scenario through QA Channel:
 
 ```bash
-node --import tsx scripts/dev/channel-message-flows.ts \
-  --channel telegram \
-  --target <telegram-chat-id> \
-  --flow working-final \
-  --duration-ms 20000
+OPENCLAW_BUILD_PRIVATE_QA=1 node scripts/run-node.mjs qa suite \
+  --provider-mode mock-openai \
+  --scenario channel-message-flows \
+  --channel-driver qa-channel
 ```
 
-Thinking preview, then a final answer:
+Run the same YAML through the real Telegram plugin against Crabline's local
+provider server:
 
 ```bash
-node --import tsx scripts/dev/channel-message-flows.ts \
-  --channel telegram \
-  --target <telegram-chat-id> \
-  --flow thinking-final
+OPENCLAW_BUILD_PRIVATE_QA=1 node scripts/run-node.mjs qa suite \
+  --provider-mode mock-openai \
+  --scenario channel-message-flows \
+  --channel-driver crabline \
+  --channel telegram
 ```
 
-## Options
+## References
 
-- `--account <accountId>`: Telegram account id when not using the default.
-- `--thread-id <id>`: Telegram forum topic/message thread id.
-- `--delay-ms <ms>`: Override preview update cadence.
-- `--duration-ms <ms>`: Simulated working duration for `working-final`.
-- `--final-text <text>`: Override the durable final message.
+- `qa/scenarios/channels/channel-message-flows.yaml`
+- `extensions/qa-channel/src/inbound.ts`
+- `extensions/qa-lab/src/qa-transport.ts`
+- `extensions/qa-lab/src/crabline-transport.ts`
+- `extensions/telegram/src/draft-stream.ts`
 
-## Notes
+A passing run observes at least one preview followed by the settled final marker. Record which driver passed: QA Channel alone does not prove Telegram plugin delivery.
 
-- `--target` is the numeric Telegram chat id.
-- `working-final` exercises native Telegram `sendMessageDraft` with static `Working` status and sample tool progress.
-- `thinking-final` exercises formatted `Thinking` reasoning preview clearing before the final answer.
-- Only `--channel telegram` is implemented for now.
+The scenario covers `channels.streaming` as primary evidence and
+`runtime.delivery` as secondary evidence.

@@ -1,122 +1,74 @@
-// MiniMax stream wrapper tests cover streamed text and reasoning conversion.
 import type { StreamFn } from "openclaw/plugin-sdk/agent-core";
-import type { Context, Model } from "openclaw/plugin-sdk/llm";
+import { createAssistantMessageEventStream, type Model } from "openclaw/plugin-sdk/llm";
 import { describe, expect, it } from "vitest";
-import { createMinimaxFastModeWrapper, createMinimaxThinkingDisabledWrapper } from "./minimax.js";
+import type { ThinkLevel } from "../../../auto-reply/thinking.js";
+import { createMinimaxThinkingDisabledWrapper } from "./minimax.js";
 
-function captureThinkingPayload(params: {
-  provider: string;
-  api: string;
-  modelId: string;
-}): unknown {
-  let capturedThinking: unknown = undefined;
-  const baseStreamFn: StreamFn = (model, context, options) => {
-    const payload: Record<string, unknown> = {};
-    options?.onPayload?.(payload, model);
-    capturedThinking = payload.thinking;
-    return {} as ReturnType<StreamFn>;
-  };
+const minimaxModel = {
+  api: "anthropic-messages",
+  provider: "minimax",
+  id: "MiniMax-M2.7",
+} as Model<"anthropic-messages">;
+const m3 = { ...minimaxModel, id: "MiniMax-M3" };
+const enabledThinking = { type: "enabled", budget_tokens: 1024 };
+const disabledThinking = { type: "disabled" };
 
-  const wrapped = createMinimaxThinkingDisabledWrapper(baseStreamFn);
-  void wrapped(
-    {
-      api: params.api,
-      provider: params.provider,
-      id: params.modelId,
-    } as Model<"anthropic-messages">,
-    { messages: [] } as Context,
-    {},
-  );
-
-  return capturedThinking;
+function captureThinkingPayload(
+  model: Model = minimaxModel,
+  payload: Record<string, unknown> = {},
+  thinkingLevel?: ThinkLevel,
+  options: Parameters<StreamFn>[2] = {},
+) {
+  void createMinimaxThinkingDisabledWrapper((streamModel, _context, streamOptions) => {
+    streamOptions?.onPayload?.(payload, streamModel);
+    return createAssistantMessageEventStream();
+  }, thinkingLevel)(model, { messages: [] }, options);
+  return payload;
 }
 
 describe("createMinimaxThinkingDisabledWrapper", () => {
-  it("disables thinking for minimax anthropic-messages provider", () => {
-    expect(
-      captureThinkingPayload({
-        provider: "minimax",
-        api: "anthropic-messages",
-        modelId: "MiniMax-M2.7",
-      }),
-    ).toEqual({ type: "disabled" });
-  });
-
-  it("disables thinking for minimax-portal anthropic-messages provider", () => {
-    expect(
-      captureThinkingPayload({
-        provider: "minimax-portal",
-        api: "anthropic-messages",
-        modelId: "MiniMax-M2.7",
-      }),
-    ).toEqual({ type: "disabled" });
-  });
-
-  it("does not affect non-minimax providers", () => {
-    expect(
-      captureThinkingPayload({
-        provider: "anthropic",
-        api: "anthropic-messages",
-        modelId: "claude-sonnet-4-6",
-      }),
-    ).toBeUndefined();
-  });
-
-  it("does not affect minimax with non-anthropic-messages api", () => {
-    expect(
-      captureThinkingPayload({
-        provider: "minimax",
-        api: "openai-completions",
-        modelId: "MiniMax-M2.7",
-      }),
-    ).toBeUndefined();
-  });
-
-  it("preserves an already-set thinking value", () => {
-    let capturedThinking: unknown = undefined;
-    const baseStreamFn: StreamFn = (model, context, options) => {
-      const payload: Record<string, unknown> = {
-        thinking: { type: "enabled", budget_tokens: 1024 },
-      };
-      options?.onPayload?.(payload, model);
-      capturedThinking = payload.thinking;
-      return {} as ReturnType<StreamFn>;
-    };
-
-    const wrapped = createMinimaxThinkingDisabledWrapper(baseStreamFn);
-    void wrapped(
-      {
-        api: "anthropic-messages",
-        provider: "minimax",
-        id: "MiniMax-M2.7",
-      } as Model<"anthropic-messages">,
-      { messages: [] } as Context,
-      {},
+  it.each([
+    ["minimax", "anthropic-messages", "MiniMax-M2.7", undefined],
+    ["minimax", "anthropic-messages", "sample-chat", undefined],
+    ["anthropic", "anthropic-messages", "claude-sonnet-4-6", undefined],
+    ["minimax", "openai-completions", "MiniMax-M2.7", undefined],
+    ["minimax", "anthropic-messages", "MiniMax-M3", undefined],
+    ["minimax-portal", "anthropic-messages", "MiniMax-M3", undefined],
+  ] as const)("sets default thinking for %s/%s/%s", (provider, api, id, expected) => {
+    expect(captureThinkingPayload({ ...minimaxModel, provider, api, id }).thinking).toEqual(
+      expected,
     );
-
-    expect(capturedThinking).toEqual({ type: "enabled", budget_tokens: 1024 });
   });
-});
 
-describe("createMinimaxFastModeWrapper", () => {
-  it("rewrites MiniMax-M2.7 to highspeed variant in fast mode", () => {
-    let capturedId = "";
-    const baseStreamFn: StreamFn = (model) => {
-      capturedId = model.id;
-      return {} as ReturnType<StreamFn>;
-    };
+  it.each([
+    ["removes implicit disabled thinking", undefined, disabledThinking, undefined],
+    ["preserves explicit off thinking", "off", disabledThinking, disabledThinking],
+    ["rewrites budget thinking to adaptive", "adaptive", enabledThinking, { type: "adaptive" }],
+  ] as const)("%s for MiniMax-M3", (_name, thinkingLevel, thinking, expected) => {
+    expect(captureThinkingPayload(m3, { thinking }, thinkingLevel).thinking).toEqual(expected);
+  });
 
-    const wrapped = createMinimaxFastModeWrapper(baseStreamFn, true);
-    void wrapped(
-      {
-        api: "anthropic-messages",
-        provider: "minimax",
-        id: "MiniMax-M2.7",
-      } as Model<"anthropic-messages">,
-      { messages: [] } as Context,
-      {},
-    );
+  it.each([
+    [500, 500],
+    [1.5, 1],
+    [0.5, 0],
+  ])("restores MiniMax-M3 maxTokens %s when rewriting budget thinking", (maxTokens, expected) => {
+    expect(
+      captureThinkingPayload(
+        m3,
+        { max_tokens: 8692, thinking: { type: "enabled", budget_tokens: 8192 } },
+        "adaptive",
+        { maxTokens },
+      ),
+    ).toMatchObject({ max_tokens: expected, thinking: { type: "adaptive" } });
+  });
 
-    expect(capturedId).toBe("MiniMax-M2.7-highspeed");
+  it("preserves explicit enabled thinking for MiniMax-M3", () => {
+    const capturedPayload = captureThinkingPayload(m3, { thinking: disabledThinking }, undefined, {
+      onPayload: (payload) => {
+        (payload as Record<string, unknown>).thinking = enabledThinking;
+      },
+    });
+    expect(capturedPayload.thinking).toEqual({ type: "enabled", budget_tokens: 1024 });
   });
 });

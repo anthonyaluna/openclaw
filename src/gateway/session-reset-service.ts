@@ -1,1018 +1,1050 @@
 // Gateway session reset/delete service.
 // Rotates transcripts and coordinates lifecycle cleanup across runtimes/hooks.
 import { randomUUID } from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
-import { ErrorCodes, errorShape } from "../../packages/gateway-protocol/src/index.js";
-import { getAcpSessionManager } from "../acp/control-plane/manager.js";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import {
+  ErrorCodes,
+  errorShape,
+  type missingScopeErrorShape,
+  type PreservedSessionWorktree,
+} from "../../packages/gateway-protocol/src/index.js";
+import { tryPrepareFreshManagerRuntimeSession } from "../acp/control-plane/manager.runtime-resume-state.js";
 import { getAcpRuntimeBackend } from "../acp/runtime/registry.js";
-import {
-  readAcpSessionMeta,
-  upsertAcpSessionMeta,
-  writeAcpSessionMetaForMigration,
-} from "../acp/runtime/session-meta.js";
-import { retireSessionMcpRuntime } from "../agents/agent-bundle-mcp-tools.js";
-import {
-  listAgentIds,
-  resolveAgentWorkspaceDir,
-  resolveDefaultAgentId,
-} from "../agents/agent-scope.js";
-import { clearBootstrapSnapshot } from "../agents/bootstrap-cache.js";
+import { rebindDurableAcpSessionMetaAfterReset } from "../acp/runtime/session-meta-reset.js";
+import { resolveAgentWorkspaceDir } from "../agents/agent-scope.js";
 import { clearAllCliSessions } from "../agents/cli-session.js";
-import { abortEmbeddedAgentRun, waitForEmbeddedAgentRunEnd } from "../agents/embedded-agent.js";
-import { stopSubagentsForRequester } from "../auto-reply/reply/abort.js";
+import { createAgentRunDirectAbortError } from "../agents/run-termination.js";
+import { resolveSessionModelRef } from "../agents/session-model-ref.js";
+import { readRegistryWorktree } from "../agents/worktrees/registry-read.js";
+import { captureWorktreeRunEndContext } from "../agents/worktrees/run-end-lifecycle.js";
 import {
-  buildSessionEndHookPayload,
-  buildSessionStartHookPayload,
-} from "../auto-reply/reply/session-hooks.js";
-import { clearSessionResetRuntimeState } from "../auto-reply/reply/session-reset-cleanup.js";
-import { cleanupBrowserSessionsForLifecycleEnd } from "../browser-lifecycle-cleanup.js";
+  prepareSessionResetCleanupGuard,
+  SessionResetCleanupError,
+  stopSessionResetSubagents,
+} from "../auto-reply/reply/session-reset-cleanup.js";
 import { getRuntimeConfig } from "../config/io.js";
 import {
-  snapshotSessionOrigin,
+  resolveSessionWorkStartError,
+  SESSION_LIFECYCLE_CHANGED_ERROR_REASON,
+  SESSION_TOTAL_TOKENS_VERSION,
+  type InternalSessionEntry,
   type SessionEntry,
-  updateSessionStore,
+  resetSessionEntryLifecycle,
 } from "../config/sessions.js";
-import { resolveSessionFilePath, resolveSessionFilePathOptions } from "../config/sessions/paths.js";
+import { rebindCliSessionReseedReceiptsForReset } from "../config/sessions/cli-session-binding.js";
+import { applySessionPermissionSelection } from "../config/sessions/permission-selection.js";
+import { preserveResetSessionPresentation } from "../config/sessions/reset-preserved-presentation.js";
 import { resolveResetPreservedSelection } from "../config/sessions/reset-preserved-selection.js";
+import { withSessionActorStorage } from "../config/sessions/session-actor-storage-acquisition.js";
+import { getSessionActorStorageBinding } from "../config/sessions/session-actor-storage-binding.js";
+import { createSessionDiffBaselineCaptureClaim } from "../config/sessions/session-diff-baseline-capture.js";
+import { preserveSessionLineage } from "../config/sessions/session-entry-lineage.js";
+import { projectPublicSessionEntry } from "../config/sessions/session-entry-projection.js";
 import {
-  canonicalizeAbsoluteSessionFilePath,
-  rewriteSessionFileForNewSessionId,
-} from "../config/sessions/session-file-rotation.js";
+  buildSessionCreationStamp,
+  preserveCreationStamp,
+} from "../config/sessions/session-entry-provenance.js";
+import { withSessionEntryReadOnlyInWorker } from "../config/sessions/session-entry-read-runtime.js";
+import { createSessionResetBoundaryId } from "../config/sessions/session-reset-boundary-event.js";
 import type { SessionAcpMeta } from "../config/sessions/types.js";
-import { CURRENT_SESSION_VERSION } from "../config/sessions/version.js";
-import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { logVerbose } from "../globals.js";
 import { createInternalHookEvent, triggerInternalHook } from "../hooks/internal-hooks.js";
-import { getSessionBindingService } from "../infra/outbound/session-binding-service.js";
 import { getGlobalHookRunner } from "../plugins/hook-runner-global.js";
 import { runPluginHostCleanup } from "../plugins/host-hook-cleanup.js";
 import { getActivePluginRegistry } from "../plugins/runtime.js";
+import { isIncognitoSessionKey, isSubagentSessionKey } from "../routing/session-key.js";
 import {
-  isSubagentSessionKey,
-  normalizeAgentId,
-  parseAgentSessionKey,
-} from "../routing/session-key.js";
+  isModelSelectionLocked,
+  MODEL_SELECTION_LOCKED_RESET_MESSAGE,
+} from "../sessions/model-overrides.js";
 import {
-  forgetActiveSessionForShutdown,
-  listActiveSessionsForShutdown,
-  noteActiveSessionForShutdown,
-} from "./active-sessions-shutdown-tracker.js";
-import { findDirectChildSessionsForParent } from "./session-child-sessions.js";
+  captureSessionTarget,
+  hasOnlySessionMutationKindActive,
+  isSessionMutationActive,
+  runSessionMutation,
+  SessionMutationPreemptTimeoutError,
+} from "../sessions/session-controller.lifecycle.js";
+import { recordSessionCreated } from "../sessions/session-created.js";
 import {
-  archiveSessionTranscriptsDetailed,
-  resolveStableSessionEndTranscript,
-  type ArchivedSessionTranscript,
-} from "./session-transcript-files.fs.js";
+  handleSessionStateSessionDeleted,
+  handleSessionStateSessionReset,
+} from "../sessions/session-state-events.js";
 import {
-  loadSessionEntry,
-  migrateAndPruneGatewaySessionStoreKey,
-  readSessionMessagesAsync,
-  resolveGatewaySessionStoreTarget,
-  resolveSessionStoreKey,
-  resolveSessionModelRef,
-} from "./session-utils.js";
+  finalizeDetachedSessionWorktree,
+  removeSessionWorktree,
+} from "../sessions/session-worktree-lifecycle.js";
+import { resolveCreatorSandbox } from "./operator-role-policy.js";
+import type * as SessionLifecycle from "./session-create-service.types.js";
+import { createResetBoundaryTranscriptSource } from "./session-end-transcript-reader.js";
+import {
+  emitSessionUnboundLifecycleEvent,
+  resetSessionAgentHarnesses,
+} from "./session-lifecycle-cleanup.js";
+import {
+  emitGatewayBeforeResetPluginHook,
+  emitGatewaySessionEndPluginHook,
+  emitGatewaySessionStartPluginHook,
+} from "./session-lifecycle-plugin-hooks.js";
+import {
+  rollbackGatewaySessionPreparation,
+  settleGatewaySessionLifecycleCommit,
+} from "./session-lifecycle-preparation.js";
+import { SessionMutationAuthorizationChangedError } from "./session-mutation-authorization-error.js";
+import { invalidSessionRequest, unavailableSessionRequest } from "./session-request-error.js";
+import {
+  buildPendingAcpMeta,
+  closeAcpRuntimeForSession,
+  closeChildAcpRuntimesForParent,
+} from "./session-reset-acp.js";
+import {
+  createSessionResetEntryChecks,
+  prepareSessionResetPermissionAuthorization,
+  resolveSessionResetAuthorizationError,
+} from "./session-reset-authorization.js";
+import { deleteIncognitoSessionForReset } from "./session-reset-incognito.js";
+import { notifyGatewaySessionReset } from "./session-reset-notifications.js";
+import { ensureSessionRuntimeCleanup } from "./session-reset-runtime-cleanup.js";
+import { resolveSessionResetTarget } from "./session-reset-target.js";
+import { readGatewayBeforeResetPluginHookMessages } from "./session-reset-transcript.js";
+import { buildResetWorkspaceFields } from "./session-reset-workspace.js";
+import { withGatewaySessionEntryReadOnly } from "./session-utils-read-lifetime.js";
+import {
+  readSessionWorkerPlacementAsync,
+  resolveSessionWorkerPlacementMutationError,
+  retireSessionWorkerPlacementBeforeMutation,
+} from "./worker-environments/session-placement-lifecycle.js";
 
-const ACP_RUNTIME_CLEANUP_TIMEOUT_MS = 15_000;
+// Reset starts no model work, so a pending provider review does not block it; its new
+// lifecycle drops the review.
+const RESET_WORK = { allowPendingWorkspace: true, purpose: "lifecycle-reset" } as const;
 
-function resolveResetSessionFile(params: {
-  nextSessionId: string;
-  currentEntry?: SessionEntry;
-  storePath: string;
-  agentId: string;
-}): string {
-  const currentEntry = params.currentEntry;
-  // Preserve explicit session-file placement across reset while swapping the
-  // embedded session id, so linked runtimes keep writing beside old transcripts.
-  const rewrittenSessionFile = currentEntry?.sessionId
-    ? rewriteSessionFileForNewSessionId({
-        sessionFile: currentEntry.sessionFile,
-        previousSessionId: currentEntry.sessionId,
-        nextSessionId: params.nextSessionId,
-      })
-    : undefined;
-  const normalizedRewrittenSessionFile =
-    rewrittenSessionFile && path.isAbsolute(rewrittenSessionFile)
-      ? canonicalizeAbsoluteSessionFilePath(rewrittenSessionFile)
-      : rewrittenSessionFile;
-  const preservedSessionFile = normalizedRewrittenSessionFile ?? currentEntry?.sessionFile;
-  return resolveSessionFilePath(
-    params.nextSessionId,
-    preservedSessionFile ? { sessionFile: preservedSessionFile } : undefined,
-    resolveSessionFilePathOptions({
-      storePath: params.storePath,
-      agentId: params.agentId,
-    }),
-  );
-}
-
-function stripRuntimeModelState(entry?: SessionEntry): SessionEntry | undefined {
-  if (!entry) {
-    return entry;
-  }
-  return {
-    ...entry,
-    // Reset should keep user selection preferences but drop per-run resolved
-    // model state so the next turn rehydrates from current config.
-    model: undefined,
-    modelProvider: undefined,
-    contextTokens: undefined,
-    contextBudgetStatus: undefined,
-    systemPromptReport: undefined,
-  };
-}
-
-export function archiveSessionTranscriptsForSession(params: {
-  sessionId: string | undefined;
-  storePath: string;
-  sessionFile?: string;
-  agentId?: string;
-  reason: "reset" | "deleted";
-  onArchiveError?: (err: unknown, sourcePath: string) => void;
-}): string[] {
-  return archiveSessionTranscriptsForSessionDetailed(params).map((entry) => entry.archivedPath);
-}
-
-export function archiveSessionTranscriptsForSessionDetailed(params: {
-  sessionId: string | undefined;
-  storePath: string;
-  sessionFile?: string;
-  agentId?: string;
-  reason: "reset" | "deleted";
-  onArchiveError?: (err: unknown, sourcePath: string) => void;
-}): ArchivedSessionTranscript[] {
-  if (!params.sessionId) {
-    return [];
-  }
-  return archiveSessionTranscriptsDetailed({
-    sessionId: params.sessionId,
-    storePath: params.storePath,
-    sessionFile: params.sessionFile,
-    agentId: params.agentId,
-    reason: params.reason,
-    onArchiveError: params.onArchiveError,
-  });
-}
-
-export function emitGatewaySessionEndPluginHook(params: {
-  cfg: OpenClawConfig;
-  sessionKey: string;
-  sessionId?: string;
-  storePath: string;
-  sessionFile?: string;
-  agentId?: string;
-  reason:
-    | "new"
-    | "reset"
-    | "idle"
-    | "daily"
-    | "compaction"
-    | "deleted"
-    | "shutdown"
-    | "restart"
-    | "unknown";
-  archivedTranscripts?: ArchivedSessionTranscript[];
-  nextSessionId?: string;
-  nextSessionKey?: string;
-}): void {
-  if (!params.sessionId) {
-    return;
-  }
-  // Drop this session from the shutdown finalizer's tracked set unconditionally
-  // -- even when no plugin hooks are registered for `session_end`, the session
-  // is being closed here and must not be re-finalized by a later shutdown drain.
-  forgetActiveSessionForShutdown(params.sessionId);
-  const hookRunner = getGlobalHookRunner();
-  if (!hookRunner?.hasHooks("session_end")) {
-    return;
-  }
-  const transcript = resolveStableSessionEndTranscript({
-    sessionId: params.sessionId,
-    storePath: params.storePath,
-    sessionFile: params.sessionFile,
-    agentId: params.agentId,
-    archivedTranscripts: params.archivedTranscripts,
-  });
-  const payload = buildSessionEndHookPayload({
-    sessionId: params.sessionId,
-    sessionKey: params.sessionKey,
-    cfg: params.cfg,
-    reason: params.reason,
-    sessionFile: transcript.sessionFile,
-    transcriptArchived: transcript.transcriptArchived,
-    nextSessionId: params.nextSessionId,
-    nextSessionKey: params.nextSessionKey,
-  });
-  void hookRunner.runSessionEnd(payload.event, payload.context).catch((err: unknown) => {
-    logVerbose(`session_end hook failed: ${String(err)}`);
-  });
-}
-
-export function emitGatewaySessionStartPluginHook(params: {
-  cfg: OpenClawConfig;
-  sessionKey: string;
-  sessionId?: string;
-  resumedFrom?: string;
-  storePath?: string;
-  sessionFile?: string;
-  agentId?: string;
-}): void {
-  if (!params.sessionId) {
-    return;
-  }
-  // Track the session for the shutdown finalizer even when no plugin hooks are
-  // registered locally, so a later restart still emits a typed `session_end`
-  // for sessions that opened while a `session_end` plugin was attached. The
-  // tracker is keyed by `sessionId`, so a session that is subsequently closed
-  // via reset / delete / compaction is forgotten before the shutdown drain
-  // ever runs (see #57790).
-  if (params.storePath) {
-    noteActiveSessionForShutdown({
-      cfg: params.cfg,
-      sessionKey: params.sessionKey,
-      sessionId: params.sessionId,
-      storePath: params.storePath,
-      sessionFile: params.sessionFile,
-      agentId: params.agentId,
-    });
-  }
-  const hookRunner = getGlobalHookRunner();
-  if (!hookRunner?.hasHooks("session_start")) {
-    return;
-  }
-  const payload = buildSessionStartHookPayload({
-    sessionId: params.sessionId,
-    sessionKey: params.sessionKey,
-    cfg: params.cfg,
-    resumedFrom: params.resumedFrom,
-  });
-  void hookRunner.runSessionStart(payload.event, payload.context).catch((err: unknown) => {
-    logVerbose(`session_start hook failed: ${String(err)}`);
-  });
-}
-
-const SHUTDOWN_DRAIN_DEFAULT_TOTAL_TIMEOUT_MS = 2_000;
-
-export type DrainActiveSessionsForShutdownResult = {
-  emittedSessionIds: string[];
-  timedOut: boolean;
+export {
+  emitGatewayBeforeResetPluginHook,
+  emitGatewaySessionEndPluginHook,
+  emitGatewaySessionStartPluginHook,
 };
 
-/**
- * Emit a typed `session_end` for every session that received `session_start`
- * but did not yet receive a paired `session_end`. The bounded total timeout
- * mirrors the gateway lifecycle hook timeout so a slow plugin cannot block
- * SIGTERM/SIGINT past the runtime's overall shutdown grace window.
- *
- * Sessions that have already been finalized through replace / reset / delete /
- * compaction are forgotten from the tracker by `emitGatewaySessionEndPluginHook`
- * before this drain runs, so they will not be double-fired here.
- */
-export async function drainActiveSessionsForShutdown(params: {
-  reason: "shutdown" | "restart";
-  totalTimeoutMs?: number;
-}): Promise<DrainActiveSessionsForShutdownResult> {
-  const tracked = listActiveSessionsForShutdown();
-  if (tracked.length === 0) {
-    return { emittedSessionIds: [], timedOut: false };
-  }
-  const totalTimeoutMs = Math.max(
-    100,
-    Math.floor(params.totalTimeoutMs ?? SHUTDOWN_DRAIN_DEFAULT_TOTAL_TIMEOUT_MS),
-  );
-  const emittedSessionIds: string[] = [];
-  const hookRunner = getGlobalHookRunner();
-  let settledEmissions = 0;
-  // Inline the session_end emission instead of calling
-  // `emitGatewaySessionEndPluginHook`, because that helper uses fire-and-forget
-  // (`void hookRunner.runSessionEnd(...)`). Start every tracked session's
-  // emission before awaiting the bounded aggregate so one slow plugin write
-  // cannot prevent later active sessions from receiving `session_end`.
-  const drain = Promise.allSettled(
-    tracked.map(async (entry) => {
-      try {
-        forgetActiveSessionForShutdown(entry.sessionId);
-        emittedSessionIds.push(entry.sessionId);
-        if (!hookRunner?.hasHooks("session_end")) {
-          return;
-        }
-        const transcript = resolveStableSessionEndTranscript({
-          sessionId: entry.sessionId,
-          storePath: entry.storePath,
-          sessionFile: entry.sessionFile,
-          agentId: entry.agentId,
-        });
-        const payload = buildSessionEndHookPayload({
-          sessionId: entry.sessionId,
-          sessionKey: entry.sessionKey,
-          cfg: entry.cfg,
-          reason: params.reason,
-          sessionFile: transcript.sessionFile,
-          transcriptArchived: transcript.transcriptArchived,
-        });
-        await hookRunner.runSessionEnd(payload.event, payload.context);
-      } catch (err) {
-        logVerbose(`session_end hook failed during shutdown drain: ${String(err)}`);
-      } finally {
-        settledEmissions++;
-      }
-    }),
-  );
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<"timeout">((resolve) => {
-    timer = setTimeout(() => resolve("timeout"), totalTimeoutMs);
-    timer.unref?.();
-  });
-  try {
-    const result = await Promise.race([drain.then(() => "ok" as const), timeout]);
-    if (result === "timeout") {
-      logVerbose(
-        `shutdown session-end drain timed out after ${totalTimeoutMs}ms with ${tracked.length - settledEmissions} session_end handler(s) still pending`,
-      );
-      return { emittedSessionIds, timedOut: true };
+export {
+  cleanupSessionBeforeMutation,
+  emitSessionUnboundLifecycleEvent,
+} from "./session-lifecycle-cleanup.js";
+
+export async function performGatewaySessionReset(
+  params: SessionLifecycle.GatewaySessionResetParams,
+): Promise<
+  | {
+      ok: true;
+      key: string;
+      entry: SessionEntry;
+      resolved: { modelProvider?: string; model?: string };
+      agentId: string;
+      storePath: string;
     }
-    return { emittedSessionIds, timedOut: false };
-  } finally {
-    if (timer) {
-      clearTimeout(timer);
+  | {
+      ok: true;
+      key: string;
+      agentId: string;
+      storePath: string;
+      incognitoDeleted: true;
+      deletedSessionId?: string;
+      worktreePreserved?: PreservedSessionWorktree;
     }
-  }
-}
-
-export async function emitSessionUnboundLifecycleEvent(params: {
-  targetSessionKey: string;
-  reason: "session-reset" | "session-delete";
-  emitHooks?: boolean;
-}) {
-  const targetKind = isSubagentSessionKey(params.targetSessionKey) ? "subagent" : "acp";
-  await getSessionBindingService().unbind({
-    targetSessionKey: params.targetSessionKey,
-    reason: params.reason,
-  });
-
-  if (params.emitHooks === false) {
-    return;
-  }
-
-  const hookRunner = getGlobalHookRunner();
-  if (!hookRunner?.hasHooks("subagent_ended")) {
-    return;
-  }
-  await hookRunner.runSubagentEnded(
-    {
-      targetSessionKey: params.targetSessionKey,
-      targetKind,
-      reason: params.reason,
-      sendFarewell: true,
-      outcome: params.reason === "session-reset" ? "reset" : "deleted",
-    },
-    {
-      childSessionKey: params.targetSessionKey,
-    },
-  );
-}
-
-async function ensureSessionRuntimeCleanup(params: {
-  cfg: OpenClawConfig;
-  key: string;
-  target: ReturnType<typeof resolveGatewaySessionStoreTarget>;
-  sessionId?: string;
-}) {
-  const closeTrackedBrowserTabs = async () => {
-    const closeKeys = new Set<string>([
-      params.key,
-      params.target.canonicalKey,
-      ...params.target.storeKeys,
-      params.sessionId ?? "",
-    ]);
-    await cleanupBrowserSessionsForLifecycleEnd({
-      cfg: params.cfg,
-      sessionKeys: [...closeKeys],
-      onWarn: (message) => logVerbose(message),
-    });
-  };
-
-  const queueKeys = new Set<string>(params.target.storeKeys);
-  queueKeys.add(params.target.canonicalKey);
-  if (params.sessionId) {
-    queueKeys.add(params.sessionId);
-  }
-  clearSessionResetRuntimeState([...queueKeys]);
-  stopSubagentsForRequester({ cfg: params.cfg, requesterSessionKey: params.target.canonicalKey });
-  if (!params.sessionId) {
-    clearBootstrapSnapshot(params.target.canonicalKey);
-    await closeTrackedBrowserTabs();
-    return undefined;
-  }
-  abortEmbeddedAgentRun(params.sessionId);
-  const ended = await waitForEmbeddedAgentRunEnd(params.sessionId, 15_000);
-  clearBootstrapSnapshot(params.target.canonicalKey);
-  if (ended) {
-    await retireSessionMcpRuntime({
-      sessionId: params.sessionId,
-      reason: "gateway-session-cleanup",
-      onError: (error, sessionId) => {
-        logVerbose(
-          `sessions cleanup: failed to dispose bundle MCP runtime for ${sessionId}: ${String(error)}`,
-        );
-      },
-    });
-    await closeTrackedBrowserTabs();
-    return undefined;
-  }
-  return errorShape(
-    ErrorCodes.UNAVAILABLE,
-    `Session ${params.key} is still active; try again in a moment.`,
-  );
-}
-
-async function runAcpCleanupStep(params: {
-  op: () => Promise<void>;
-}): Promise<{ status: "ok" } | { status: "timeout" } | { status: "error"; error: unknown }> {
-  let timer: NodeJS.Timeout | undefined;
-  const timeoutPromise = new Promise<{ status: "timeout" }>((resolve) => {
-    timer = setTimeout(() => resolve({ status: "timeout" }), ACP_RUNTIME_CLEANUP_TIMEOUT_MS);
-  });
-  const opPromise = params
-    .op()
-    .then(() => ({ status: "ok" as const }))
-    .catch((error: unknown) => ({ status: "error" as const, error }));
-  const outcome = await Promise.race([opPromise, timeoutPromise]);
-  if (timer) {
-    clearTimeout(timer);
-  }
-  return outcome;
-}
-
-async function closeAcpRuntimeForSession(params: {
-  cfg: OpenClawConfig;
-  sessionKey: string;
-  fallbackSessionKeys?: Array<string | undefined>;
-  reason: "session-reset" | "session-delete";
-  onResetMeta?: (params: { sessionKey: string; meta: SessionAcpMeta }) => void;
-}) {
-  const sessionKeys = Array.from(
-    new Set(
-      [params.sessionKey, ...(params.fallbackSessionKeys ?? [])]
-        .map((key) => (typeof key === "string" ? key.trim() : ""))
-        .filter(Boolean),
-    ),
-  );
-  let acpMeta: SessionAcpMeta | undefined;
-  let acpSessionKey = params.sessionKey;
-  for (const sessionKey of sessionKeys) {
-    acpMeta = readAcpSessionMeta({ sessionKey });
-    if (acpMeta) {
-      acpSessionKey = sessionKey;
-      break;
-    }
-  }
-  if (!acpMeta) {
-    return undefined;
-  }
-  const acpManager = getAcpSessionManager();
-  const cancelOutcome = await runAcpCleanupStep({
-    op: async () => {
-      await acpManager.cancelSession({
-        cfg: params.cfg,
-        sessionKey: acpSessionKey,
-        reason: params.reason,
-      });
-    },
-  });
-  if (cancelOutcome.status === "timeout") {
-    return errorShape(
-      ErrorCodes.UNAVAILABLE,
-      `Session ${params.sessionKey} is still active; try again in a moment.`,
-    );
-  }
-  if (cancelOutcome.status === "error") {
-    logVerbose(
-      `sessions.${params.reason}: ACP cancel failed for ${params.sessionKey}: ${String(cancelOutcome.error)}`,
-    );
-  }
-
-  const closeOutcome = await runAcpCleanupStep({
-    op: async () => {
-      await acpManager.closeSession({
-        cfg: params.cfg,
-        sessionKey: acpSessionKey,
-        reason: params.reason,
-        discardPersistentState: true,
-        requireAcpSession: false,
-        allowBackendUnavailable: true,
-      });
-    },
-  });
-  if (closeOutcome.status === "timeout") {
-    return errorShape(
-      ErrorCodes.UNAVAILABLE,
-      `Session ${params.sessionKey} is still active; try again in a moment.`,
-    );
-  }
-  if (closeOutcome.status === "error") {
-    logVerbose(
-      `sessions.${params.reason}: ACP runtime close failed for ${params.sessionKey}: ${String(closeOutcome.error)}`,
-    );
-  }
-  if (params.reason === "session-delete") {
-    await upsertAcpSessionMeta({
-      cfg: params.cfg,
-      sessionKey: acpSessionKey,
-      mutate: () => null,
-    });
-  } else {
-    const resetMeta = await ensureFreshAcpResetState({
-      cfg: params.cfg,
-      sessionKey: acpSessionKey,
-      reason: params.reason,
-      acpMeta,
-    });
-    if (resetMeta) {
-      params.onResetMeta?.({ sessionKey: acpSessionKey, meta: resetMeta });
-    }
-  }
-  return undefined;
-}
-
-function buildPendingAcpMeta(base: SessionAcpMeta, now: number): SessionAcpMeta {
-  const currentIdentity = base.identity;
-  const nextIdentity = currentIdentity
-    ? {
-        state: "pending" as const,
-        ...(currentIdentity.acpxRecordId ? { acpxRecordId: currentIdentity.acpxRecordId } : {}),
-        source: currentIdentity.source,
-        lastUpdatedAt: now,
-      }
-    : undefined;
-  return {
-    backend: base.backend,
-    agent: base.agent,
-    runtimeSessionName: base.runtimeSessionName,
-    ...(nextIdentity ? { identity: nextIdentity } : {}),
-    mode: base.mode,
-    ...(base.runtimeOptions ? { runtimeOptions: base.runtimeOptions } : {}),
-    ...(base.cwd ? { cwd: base.cwd } : {}),
-    state: "idle",
-    lastActivityAt: now,
-  };
-}
-
-async function ensureFreshAcpResetState(params: {
-  cfg: OpenClawConfig;
-  sessionKey: string;
-  reason: "session-reset" | "session-delete";
-  acpMeta: SessionAcpMeta;
-}): Promise<SessionAcpMeta | undefined> {
-  if (params.reason !== "session-reset") {
-    return undefined;
-  }
-  const latestMeta =
-    readAcpSessionMeta({
-      sessionKey: params.sessionKey,
-    }) ?? params.acpMeta;
-  if (
-    !latestMeta?.identity ||
-    latestMeta.identity.state !== "resolved" ||
-    (!latestMeta.identity.acpxSessionId && !latestMeta.identity.agentSessionId)
-  ) {
-    return undefined;
-  }
-
-  const backendId = (latestMeta.backend || params.cfg.acp?.backend || "").trim() || undefined;
-  try {
-    await getAcpRuntimeBackend(backendId)?.runtime.prepareFreshSession?.({
-      sessionKey: params.sessionKey,
-    });
-  } catch (error) {
-    logVerbose(
-      `sessions.${params.reason}: ACP prepareFreshSession failed for ${params.sessionKey}: ${String(error)}`,
-    );
-  }
-
-  const now = Date.now();
-  let resetMeta: SessionAcpMeta | undefined;
-  await upsertAcpSessionMeta({
-    cfg: params.cfg,
-    sessionKey: params.sessionKey,
-    mutate: (current) => {
-      resetMeta = buildPendingAcpMeta(current ?? latestMeta, now);
-      return resetMeta;
-    },
-  });
-  return resetMeta;
-}
-
-async function closeChildAcpRuntimesForParent(params: {
-  cfg: OpenClawConfig;
-  parentKey: string;
-  reason: "session-reset" | "session-delete";
-}): Promise<void> {
-  // Enumerate across every agent session store, not just the parent's: ACP
-  // spawns create child keys under the target agent (`agent:<targetAgentId>:acp:…`)
-  // whose entries live in that agent's store, which is a different file from the
-  // parent's under the default per-agent layout. The combined gateway store
-  // aggregates all agent stores under canonical keys (same source the dashboard
-  // session list uses).
-  let children: Array<{ sessionKey: string }>;
-  try {
-    children = findDirectChildSessionsForParent({
-      cfg: params.cfg,
-      parentKey: params.parentKey,
-    }).flatMap(({ sessionKey }) => {
-      const acpMeta = readAcpSessionMeta({ sessionKey });
-      return acpMeta ? [{ sessionKey }] : [];
-    });
-  } catch (error) {
-    logVerbose(
-      `sessions.${params.reason}: failed to enumerate sessions for child ACP cleanup: ${String(error)}`,
-    );
-    return;
-  }
-  // Close only direct ACP-backed children of the session being mutated; the
-  // parent itself is closed separately by the caller. Without this, child ACP
-  // sessions spawned via sessions_spawn are orphaned on parent reset/delete.
-  // Close children concurrently so total latency is bounded by a single ACP
-  // cleanup timeout window rather than scaling with the number of stuck
-  // children; per-child failures are logged best-effort and never propagated,
-  // so a stuck child cannot block or fail the parent mutation.
-  await Promise.allSettled(
-    children.map(({ sessionKey }) =>
-      closeAcpRuntimeForSession({
-        cfg: params.cfg,
-        sessionKey,
-        reason: params.reason,
-      }).then((childError) => {
-        if (childError) {
-          logVerbose(`sessions.${params.reason}: child ACP cleanup incomplete for ${sessionKey}`);
-        }
-      }),
-    ),
-  );
-}
-
-export async function cleanupSessionBeforeMutation(params: {
-  cfg: OpenClawConfig;
-  key: string;
-  target: ReturnType<typeof resolveGatewaySessionStoreTarget>;
-  entry: SessionEntry | undefined;
-  legacyKey?: string;
-  canonicalKey?: string;
-  reason: "session-reset" | "session-delete";
-  onAcpResetMeta?: (params: { sessionKey: string; meta: SessionAcpMeta }) => void;
-}) {
-  const cleanupError = await ensureSessionRuntimeCleanup({
-    cfg: params.cfg,
-    key: params.key,
-    target: params.target,
-    sessionId: params.entry?.sessionId,
-  });
-  if (cleanupError) {
-    return cleanupError;
-  }
-  const pluginCleanup = await runPluginHostCleanup({
-    cfg: params.cfg,
-    registry: getActivePluginRegistry(),
-    reason: params.reason === "session-reset" ? "reset" : "delete",
-    sessionKey: params.target.canonicalKey ?? params.key,
-  });
-  for (const failure of pluginCleanup.failures) {
-    logVerbose(
-      `plugin host cleanup failed for ${failure.pluginId}/${failure.hookId}: ${String(failure.error)}`,
-    );
-  }
-  const parentSessionKey = params.target.canonicalKey ?? params.canonicalKey ?? params.key;
-  const parentAcpError = await closeAcpRuntimeForSession({
-    cfg: params.cfg,
-    sessionKey: parentSessionKey,
-    fallbackSessionKeys: [params.canonicalKey, params.legacyKey, params.key],
-    reason: params.reason,
-    onResetMeta: params.onAcpResetMeta,
-  });
-  await closeChildAcpRuntimesForParent({
-    cfg: params.cfg,
-    parentKey: params.target.canonicalKey ?? params.canonicalKey ?? params.key,
-    reason: params.reason,
-  });
-  return parentAcpError;
-}
-
-export async function emitGatewayBeforeResetPluginHook(params: {
-  cfg: OpenClawConfig;
-  key: string;
-  target: ReturnType<typeof resolveGatewaySessionStoreTarget>;
-  storePath: string;
-  entry?: SessionEntry;
-  reason: "new" | "reset";
-}): Promise<void> {
-  const hookRunner = getGlobalHookRunner();
-  if (!hookRunner?.hasHooks("before_reset")) {
-    return;
-  }
-
-  const sessionKey = params.target.canonicalKey ?? params.key;
-  const sessionId = params.entry?.sessionId;
-  const sessionFile = params.entry?.sessionFile;
-  const agentId = normalizeAgentId(params.target.agentId ?? resolveDefaultAgentId(params.cfg));
-  const workspaceDir = resolveAgentWorkspaceDir(params.cfg, agentId);
-  let messages: unknown[] = [];
-  try {
-    if (typeof sessionId === "string" && sessionId.trim().length > 0) {
-      messages = await readSessionMessagesAsync(sessionId, params.storePath, sessionFile, {
-        mode: "full",
-        reason: "before_reset hook payload",
-      });
-    }
-  } catch (err) {
-    logVerbose(
-      `before_reset: failed to read session messages for ${sessionId ?? "(none)"}; firing hook with empty messages (${String(err)})`,
-    );
-  }
-
-  void hookRunner
-    .runBeforeReset(
-      {
-        sessionFile,
-        messages,
-        reason: params.reason,
-      },
-      {
-        agentId,
-        sessionKey,
-        sessionId,
-        workspaceDir,
-      },
-    )
-    .catch((err: unknown) => {
-      logVerbose(`before_reset hook failed: ${String(err)}`);
-    });
-}
-
-export async function performGatewaySessionReset(params: {
-  key: string;
-  agentId?: string;
-  reason: "new" | "reset";
-  commandSource: string;
-}): Promise<
-  | { ok: true; key: string; entry: SessionEntry; agentId: string }
   | { ok: false; error: ReturnType<typeof errorShape> }
 > {
-  const resetTarget = (() => {
-    const cfg = getRuntimeConfig();
-    const explicitAgentId = params.agentId ? normalizeAgentId(params.agentId) : undefined;
-    const parsedKey = parseAgentSessionKey(params.key);
-    const inferredGlobalAgentId =
-      !explicitAgentId &&
-      parsedKey &&
-      resolveSessionStoreKey({ cfg, sessionKey: params.key }) === "global"
-        ? normalizeAgentId(parsedKey.agentId)
-        : undefined;
-    const requestedAgentId = explicitAgentId ?? inferredGlobalAgentId;
-    if (requestedAgentId && !listAgentIds(cfg).includes(requestedAgentId)) {
-      return {
-        ok: false as const,
-        error: errorShape(ErrorCodes.INVALID_REQUEST, `Unknown agent id: ${requestedAgentId}`),
-      };
-    }
-    if (
-      explicitAgentId &&
-      parsedKey?.agentId &&
-      normalizeAgentId(parsedKey.agentId) !== explicitAgentId
-    ) {
-      return {
-        ok: false as const,
-        error: errorShape(ErrorCodes.INVALID_REQUEST, "session key agent does not match agentId"),
-      };
-    }
-    const target = resolveGatewaySessionStoreTarget({
-      cfg,
-      key: params.key,
-      ...(requestedAgentId ? { agentId: requestedAgentId } : {}),
-    });
-    return { ok: true as const, cfg, target, storePath: target.storePath, requestedAgentId };
-  })();
+  const worktreeContext = captureWorktreeRunEndContext(process.env);
+  const worktreeEnv = { ...process.env, ...worktreeContext.environment };
+  const resetTarget = await resolveSessionResetTarget(getRuntimeConfig(), params);
   if (!resetTarget.ok) {
     return resetTarget;
   }
-  const { cfg, target, storePath, requestedAgentId } = resetTarget;
-  const { entry, legacyKey, canonicalKey } = loadSessionEntry(
-    params.key,
-    requestedAgentId ? { agentId: requestedAgentId } : undefined,
-  );
-  const hadExistingEntry = Boolean(entry);
-  const agentId = normalizeAgentId(target.agentId ?? resolveDefaultAgentId(cfg));
-  const workspaceDir = resolveAgentWorkspaceDir(cfg, agentId);
-  let pendingAcpResetMeta: { sessionKey: string; meta: SessionAcpMeta } | undefined;
-  const hookEvent = createInternalHookEvent(
-    "command",
-    params.reason,
-    target.canonicalKey ?? params.key,
-    {
-      sessionEntry: entry,
-      previousSessionEntry: entry,
-      commandSource: params.commandSource,
-      cfg,
-      workspaceDir,
-    },
-  );
-  await triggerInternalHook(hookEvent);
-  const mutationCleanupError = await cleanupSessionBeforeMutation({
-    cfg,
+  const lookup = {
+    cfg: resetTarget.cfg,
     key: params.key,
-    target,
-    entry,
-    legacyKey,
-    canonicalKey,
-    reason: "session-reset",
-    onAcpResetMeta: (meta) => {
-      pendingAcpResetMeta = meta;
-    },
-  });
-  if (mutationCleanupError) {
-    return { ok: false, error: mutationCleanupError };
-  }
-
-  let oldSessionId: string | undefined;
-  let oldSessionFile: string | undefined;
-  let resetSourceEntry: SessionEntry | undefined;
-  const next = await updateSessionStore(storePath, (store) => {
-    const { primaryKey } = migrateAndPruneGatewaySessionStoreKey({
-      cfg,
-      key: params.key,
-      store,
-      ...(requestedAgentId ? { agentId: requestedAgentId } : {}),
-    });
-    const currentEntry = store[primaryKey];
-    resetSourceEntry = currentEntry ? { ...currentEntry } : undefined;
-    const parsed = parseAgentSessionKey(primaryKey);
-    const sessionAgentId = normalizeAgentId(
-      parsed?.agentId ?? target.agentId ?? requestedAgentId ?? resolveDefaultAgentId(cfg),
+    agentId: resetTarget.requestedAgentId,
+    excludeInternalEffects: true,
+  };
+  const run = () =>
+    withGatewaySessionEntryReadOnly(lookup, async ({ entry }) =>
+      performPreparedGatewaySessionReset({
+        params,
+        resetTarget,
+        worktreeContext,
+        worktreeEnv,
+        lookup,
+        initialResetEntry: entry,
+      }),
     );
-    const resetPreservedSelection = resolveResetPreservedSelection({
-      entry: currentEntry,
-    });
-    const resetEntry = {
-      ...stripRuntimeModelState(currentEntry),
-      providerOverride: undefined,
-      modelOverride: undefined,
-      modelOverrideSource: undefined,
-      authProfileOverride: undefined,
-      authProfileOverrideSource: undefined,
-      authProfileOverrideCompactionCount: undefined,
-      ...resetPreservedSelection,
-    };
-    const resolvedModel = resolveSessionModelRef(cfg, resetEntry, sessionAgentId);
-    oldSessionId = currentEntry?.sessionId;
-    oldSessionFile = currentEntry?.sessionFile;
-    const now = Date.now();
-    const nextSessionId = randomUUID();
-    const sessionFile = resolveResetSessionFile({
-      nextSessionId,
-      currentEntry,
-      storePath,
-      agentId: sessionAgentId,
-    });
-    const nextEntry: SessionEntry = {
-      sessionId: nextSessionId,
-      sessionFile,
-      updatedAt: now,
-      systemSent: false,
-      abortedLastRun: false,
-      thinkingLevel: currentEntry?.thinkingLevel,
-      fastMode: currentEntry?.fastMode,
-      verboseLevel: currentEntry?.verboseLevel,
-      traceLevel: currentEntry?.traceLevel,
-      reasoningLevel: currentEntry?.reasoningLevel,
-      elevatedLevel: currentEntry?.elevatedLevel,
-      ttsAuto: currentEntry?.ttsAuto,
-      execHost: currentEntry?.execHost,
-      execSecurity: currentEntry?.execSecurity,
-      execAsk: currentEntry?.execAsk,
-      execNode: currentEntry?.execNode,
-      responseUsage: currentEntry?.responseUsage,
-      // Resets should keep the user's explicit selection, but clear any
-      // temporary fallback model that was pinned during the previous run.
-      ...resetPreservedSelection,
-      groupActivation: currentEntry?.groupActivation,
-      groupActivationNeedsSystemIntro: currentEntry?.groupActivationNeedsSystemIntro,
-      chatType: currentEntry?.chatType,
-      model: resolvedModel.model,
-      modelProvider: resolvedModel.provider,
-      contextTokens: resetEntry?.contextTokens,
-      compactionCount: currentEntry?.compactionCount,
-      compactionCheckpoints: currentEntry?.compactionCheckpoints,
-      sendPolicy: currentEntry?.sendPolicy,
-      queueMode: currentEntry?.queueMode,
-      queueDebounceMs: currentEntry?.queueDebounceMs,
-      queueCap: currentEntry?.queueCap,
-      queueDrop: currentEntry?.queueDrop,
-      spawnedBy: currentEntry?.spawnedBy,
-      spawnedWorkspaceDir: currentEntry?.spawnedWorkspaceDir,
-      spawnedCwd: currentEntry?.spawnedCwd,
-      parentSessionKey: currentEntry?.parentSessionKey,
-      forkedFromParent: currentEntry?.forkedFromParent,
-      spawnDepth: currentEntry?.spawnDepth,
-      subagentRole: currentEntry?.subagentRole,
-      subagentControlScope: currentEntry?.subagentControlScope,
-      label: currentEntry?.label,
-      displayName: currentEntry?.displayName,
-      channel: currentEntry?.channel,
-      groupId: currentEntry?.groupId,
-      subject: currentEntry?.subject,
-      groupChannel: currentEntry?.groupChannel,
-      space: currentEntry?.space,
-      origin: snapshotSessionOrigin(currentEntry),
-      deliveryContext: currentEntry?.deliveryContext,
-      cliSessionBindings: currentEntry?.cliSessionBindings,
-      cliSessionIds: currentEntry?.cliSessionIds,
-      claudeCliSessionId: currentEntry?.claudeCliSessionId,
-      lastChannel: currentEntry?.lastChannel,
-      lastTo: currentEntry?.lastTo,
-      lastAccountId: currentEntry?.lastAccountId,
-      lastThreadId: currentEntry?.lastThreadId,
-      // Do not carry the cached skills catalog across /new. Long-lived channel
-      // sessions (Signal DMs/groups in particular) otherwise keep advertising a
-      // stale <available_skills> block even after reset/restart, because the
-      // skills snapshot version is runtime-local and may reset to 0.
-      inputTokens: 0,
-      outputTokens: 0,
-      totalTokens: 0,
-      totalTokensFresh: true,
-    };
-    // Drop CLI provider bindings so the next turn after reset starts a fresh
-    // CLI conversation on the provider side. Preserved only for spawned
-    // subagents (canonical `:subagent:` keys), where Tak Hoffman's fa56682b3ced
-    // regression fix intentionally protects CLI continuity for
-    // orchestration-driven resets. Non-subagent sessions that happen to set
-    // `parentSessionKey` (e.g. dashboard children) are not exempt.
-    if (!isSubagentSessionKey(primaryKey)) {
-      clearAllCliSessions(nextEntry);
-    }
-    store[primaryKey] = nextEntry;
-    return nextEntry;
-  });
-  if (pendingAcpResetMeta) {
-    writeAcpSessionMetaForMigration({
-      sessionKey: pendingAcpResetMeta.sessionKey,
-      sessionId: next.sessionId,
-      meta: pendingAcpResetMeta.meta,
-    });
-  }
-  await emitGatewayBeforeResetPluginHook({
-    cfg,
-    key: params.key,
-    target,
-    storePath,
-    entry: resetSourceEntry,
-    reason: params.reason,
-  });
+  // Effect checks below own caller authority; accepted cleanup keeps its actor after caller closure.
+  const reset = await withSessionActorStorage(
+    {
+      sessionKey: resetTarget.target.canonicalKey,
+      agentId: resetTarget.target.agentId,
+      storePath: resetTarget.storePath,
+    },
+    {
+      lifetime: { assertCurrent() {}, assertReadable() {} },
+      authority: { assertCurrent() {}, authorize() {} },
+    },
+    run,
+  );
+  return reset ?? run();
+}
 
-  const archivedTranscripts = archiveSessionTranscriptsForSessionDetailed({
-    sessionId: oldSessionId,
-    storePath,
-    sessionFile: oldSessionFile,
-    agentId: target.agentId,
-    reason: "reset",
+async function performPreparedGatewaySessionReset({
+  params,
+  resetTarget,
+  worktreeContext,
+  worktreeEnv,
+  lookup,
+  initialResetEntry,
+}: {
+  params: Parameters<typeof performGatewaySessionReset>[0];
+  resetTarget: Extract<Awaited<ReturnType<typeof resolveSessionResetTarget>>, { ok: true }>;
+  worktreeContext: ReturnType<typeof captureWorktreeRunEndContext>;
+  worktreeEnv: NodeJS.ProcessEnv;
+  lookup: Parameters<typeof withGatewaySessionEntryReadOnly>[0];
+  initialResetEntry: SessionEntry | undefined;
+}): ReturnType<typeof performGatewaySessionReset> {
+  const memory = getSessionActorStorageBinding({
+    sessionKey: resetTarget.target.canonicalKey,
+    agentId: resetTarget.target.agentId,
+    storePath: resetTarget.storePath,
   });
-  fs.mkdirSync(path.dirname(next.sessionFile as string), { recursive: true });
-  if (!fs.existsSync(next.sessionFile as string)) {
-    const header = {
-      type: "session",
-      version: CURRENT_SESSION_VERSION,
-      id: next.sessionId,
-      timestamp: new Date().toISOString(),
-      cwd: process.cwd(),
-    };
-    fs.writeFileSync(next.sessionFile as string, `${JSON.stringify(header)}\n`, {
-      encoding: "utf-8",
-      mode: 0o600,
+  const {
+    authorizeResetCreation,
+    resolveResetOwnershipError,
+    resolveResetHarnessError,
+    resolveFastModeSelectionError,
+  } = createSessionResetEntryChecks(params, resetTarget);
+  const reportLifecycleCleanupError = (error: unknown) => {
+    if (params.onLifecycleCleanupError) {
+      params.onLifecycleCleanupError(error);
+      return;
+    }
+    logVerbose(`session lifecycle resource cleanup failed: ${String(error)}`);
+  };
+  const assertReadAuthorized = () => {
+    params.assertCurrent?.();
+    params.assertAuthorizedInstance?.();
+  };
+  const permissionAuthority = await prepareSessionResetPermissionAuthorization(
+    params,
+    resetTarget,
+    initialResetEntry,
+    assertReadAuthorized,
+  );
+  using _ = { [Symbol.dispose]: permissionAuthority.release };
+  const loadResetSession = (assertReadCurrent?: () => void) =>
+    withGatewaySessionEntryReadOnly(lookup, async (current) => {
+      assertReadCurrent?.();
+      return current;
     });
-  }
-  emitGatewaySessionEndPluginHook({
-    cfg,
-    sessionKey: target.canonicalKey ?? params.key,
-    sessionId: oldSessionId,
-    storePath,
-    sessionFile: oldSessionFile,
-    agentId: target.agentId,
-    reason: params.reason,
-    archivedTranscripts,
-    nextSessionId: next.sessionId,
-  });
-  emitGatewaySessionStartPluginHook({
-    cfg,
-    sessionKey: target.canonicalKey ?? params.key,
-    sessionId: next.sessionId,
-    resumedFrom: oldSessionId,
-    storePath,
-    sessionFile: next.sessionFile,
-    agentId: target.agentId,
-  });
-  if (hadExistingEntry) {
-    await emitSessionUnboundLifecycleEvent({
-      targetSessionKey: target.canonicalKey ?? params.key,
-      reason: "session-reset",
+  const expectedSessionMatches = (entry: SessionEntry | undefined): boolean =>
+    params.expectedSessionId === undefined || entry?.sessionId === params.expectedSessionId;
+  const sessionChangedError = () =>
+    errorShape(ErrorCodes.INVALID_REQUEST, `Session ${params.key} changed before reset. Retry.`, {
+      details: { reason: SESSION_LIFECYCLE_CHANGED_ERROR_REASON },
     });
+  const resolveResetCreationError = (entry: SessionEntry | undefined) =>
+    !expectedSessionMatches(entry)
+      ? sessionChangedError()
+      : !entry
+        ? authorizeResetCreation()
+        : undefined;
+  const resolveResetEntryAccessError = (entry: SessionEntry | undefined, canonicalKey: string) =>
+    resolveSessionResetAuthorizationError(entry, params, permissionAuthority) ??
+    resolveFastModeSelectionError(entry) ??
+    resolveResetOwnershipError(entry, canonicalKey);
+  const initialEntryError =
+    resolveResetCreationError(initialResetEntry) ??
+    resolveSessionResetAuthorizationError(initialResetEntry, params, permissionAuthority) ??
+    resolveResetOwnershipError(initialResetEntry) ??
+    resolveFastModeSelectionError(initialResetEntry) ??
+    resolveResetHarnessError(initialResetEntry);
+  if (initialEntryError) {
+    return { ok: false, error: initialEntryError };
   }
-  return { ok: true, key: target.canonicalKey, entry: next, agentId: target.agentId };
+  // Reject before interrupting admitted work or firing reset hooks. The model lock is
+  // session-id scoped, so rotating first would silently detach native harness ownership.
+  if (isModelSelectionLocked(initialResetEntry)) {
+    return invalidSessionRequest(MODEL_SELECTION_LOCKED_RESET_MESSAGE);
+  }
+  const workerPlacementContext =
+    params.workerPlacementContext ??
+    (await import("./session-worker-placement-context.js")).resolveSessionWorkerPlacementContext();
+  const resolveResetEntryStateError = (entry: SessionEntry | undefined, canonicalKey: string) => {
+    const placementError = resolveSessionWorkerPlacementMutationError({
+      action: "reset",
+      context: workerPlacementContext,
+      key: params.key,
+      sessionId: normalizeOptionalString(entry?.sessionId),
+    });
+    if (placementError) {
+      return errorShape(ErrorCodes.INVALID_REQUEST, placementError.message);
+    }
+    // Reset drains pending preparation before replacing the session.
+    const archivedSessionError = resolveSessionWorkStartError(canonicalKey, entry, RESET_WORK);
+    if (archivedSessionError) {
+      return errorShape(ErrorCodes.INVALID_REQUEST, archivedSessionError);
+    }
+    if (isModelSelectionLocked(entry)) {
+      return errorShape(ErrorCodes.INVALID_REQUEST, MODEL_SELECTION_LOCKED_RESET_MESSAGE);
+    }
+    if (!entry && isIncognitoSessionKey(resetTarget.target.canonicalKey)) {
+      return errorShape(ErrorCodes.INVALID_REQUEST, `unknown session: ${params.key}`);
+    }
+    return undefined;
+  };
+  const resetLifecycleIdentities = [
+    resetTarget.target.canonicalKey,
+    params.key,
+    initialResetEntry?.sessionId,
+  ];
+  const activeLifecycleMutation = isSessionMutationActive(
+    resetTarget.storePath,
+    resetLifecycleIdentities,
+  );
+  const activeCompaction = hasOnlySessionMutationKindActive(
+    resetTarget.storePath,
+    resetLifecycleIdentities,
+    "compaction",
+  );
+  if (activeLifecycleMutation && !activeCompaction) {
+    return unavailableSessionRequest(
+      `Session ${params.key} has another lifecycle mutation in progress; try again.`,
+    );
+  }
+  let resetPreparationError: ReturnType<typeof errorShape> | undefined;
+  let preparedResetSessionId: string | undefined;
+  let preparedResetEntry: SessionEntry | undefined;
+  let preparedLifecycle: SessionLifecycle.PreparedGatewaySessionLifecycle | undefined;
+  let lifecyclePreparationCommitted = false;
+  try {
+    return await runSessionMutation({
+      diagnosticLabel: "reset",
+      target: captureSessionTarget({
+        storeScope: resetTarget.storePath,
+        sessionKey: resetTarget.target.canonicalKey,
+        aliases: resetLifecycleIdentities,
+        agentId: resetTarget.target.agentId,
+        incarnation: initialResetEntry?.sessionId,
+      }),
+      kind: "reset",
+      policy: "preempt",
+      assertCurrent: assertReadAuthorized,
+      preempt: {
+        activeRun: "abort",
+        waitingInputs: "cancel",
+        reason: createAgentRunDirectAbortError("reset"),
+        shouldPreempt: () => resetPreparationError === undefined,
+        stopChildren: async (applyParentStop) => {
+          const cleanup = await prepareSessionResetCleanupGuard({
+            agentId: resetTarget.target.agentId,
+            storePath: resetTarget.storePath,
+            sessionKey: resetTarget.target.canonicalKey,
+            expectedSession: preparedResetEntry,
+            assertCurrent: assertReadAuthorized,
+          });
+          try {
+            return await stopSessionResetSubagents({
+              cfg: resetTarget.cfg,
+              sessionKey: resetTarget.target.canonicalKey,
+              agentId: resetTarget.target.agentId,
+              assertCurrent: cleanup.assertCurrent,
+              beforeKill: applyParentStop,
+            });
+          } finally {
+            cleanup.release();
+          }
+        },
+      },
+      // Mark the mutation first, then interrupt outside the identity lock. This
+      // lets aborted runs finish admission cleanup without deadlocking reset.
+      prepare: async () => {
+        assertReadAuthorized();
+        const { entry: currentEntry, canonicalKey: currentCanonicalKey } =
+          await loadResetSession(assertReadAuthorized);
+        await readSessionWorkerPlacementAsync({
+          context: workerPlacementContext,
+          sessionId: normalizeOptionalString(currentEntry?.sessionId),
+        });
+        assertReadAuthorized();
+        // Check the locked generation before interrupting any work; a replaced
+        // foreign row must not be reset or have its admitted run cancelled.
+        resetPreparationError =
+          resolveResetCreationError(currentEntry) ??
+          resolveResetEntryAccessError(currentEntry, resetTarget.target.canonicalKey) ??
+          resolveResetHarnessError(currentEntry) ??
+          resolveResetEntryStateError(currentEntry, currentCanonicalKey);
+        if (resetPreparationError) {
+          return;
+        }
+        preparedResetSessionId = normalizeOptionalString(currentEntry?.sessionId);
+        preparedResetEntry = currentEntry;
+      },
+      run: async () => {
+        const { cfg, target, storePath } = resetTarget;
+        if (resetPreparationError) {
+          return { ok: false, error: resetPreparationError };
+        }
+        params.assertCurrent?.();
+        params.assertAuthorizedInstance?.();
+        if (params.prepareLifecycle) {
+          const prepared = await params.prepareLifecycle({
+            agentId: target.agentId,
+            entry: preparedResetEntry,
+            key: target.canonicalKey,
+            storePath,
+          });
+          assertReadAuthorized();
+          if (!prepared.ok) {
+            return { ok: false, error: prepared.error };
+          }
+          preparedLifecycle = prepared.value;
+        }
+        const { entry, legacyKey, canonicalKey } = await loadResetSession(assertReadAuthorized);
+        if (!memory && normalizeOptionalString(entry?.sessionId) !== preparedResetSessionId) {
+          return params.expectedSessionId === undefined
+            ? unavailableSessionRequest(`Session ${params.key} changed before reset. Retry.`)
+            : { ok: false, error: sessionChangedError() };
+        }
+        // Admitted directives can finish persisting while reset drains them.
+        // Recheck their final selection before retiring placement or running cleanup.
+        const entryStateError =
+          resolveResetEntryAccessError(entry, canonicalKey) ??
+          resolveResetEntryStateError(entry, canonicalKey);
+        if (entryStateError) {
+          return { ok: false, error: entryStateError };
+        }
+        const incognito = entry?.incognito === true || isIncognitoSessionKey(target.canonicalKey);
+        // Drain first so a legitimate local turn can release its claim. Retire only
+        // after every non-destructive guard is rechecked; a placement race must abort
+        // before hooks, runtime cleanup, or session mutation begins.
+        const placementRetirementError = await retireSessionWorkerPlacementBeforeMutation({
+          action: "reset",
+          context: workerPlacementContext,
+          key: params.key,
+          sessionId: normalizeOptionalString(entry?.sessionId),
+          assertCurrent: assertReadAuthorized,
+        });
+        if (placementRetirementError) {
+          return invalidSessionRequest(placementRetirementError.message);
+        }
+        if (entry?.worktree?.id) {
+          const record = await readRegistryWorktree(worktreeContext, entry.worktree.id);
+          params.assertCurrent?.();
+          if (record && record.removedAt === undefined) {
+            const { withSettledLocalWorkspace } =
+              await import("./worker-environments/local-workspace-projection.js");
+            await withSettledLocalWorkspace(
+              {
+                worktree: record,
+                env: worktreeEnv,
+                assertCurrent: params.assertCurrent,
+                retireRuntime: true,
+              },
+              async () => {},
+            );
+          }
+        }
+        const hadExistingEntry = Boolean(entry);
+        const detachedWorktreeId = params.clearSpawnedCwd
+          ? normalizeOptionalString(entry?.worktree?.id)
+          : undefined;
+        const resetLifecycleRevision = entry?.lifecycleRevision;
+        const agentId = target.agentId;
+        const workspaceDir = resolveAgentWorkspaceDir(cfg, agentId);
+        const resetPluginRegistry = getActivePluginRegistry();
+        const isResetLifecycleCurrent = () => {
+          try {
+            params.assertCurrent?.();
+            return true;
+          } catch {
+            return false;
+          }
+        };
+        let deferredAcpResetState: { sessionKey: string; meta: SessionAcpMeta } | undefined;
+        const hookEvent = createInternalHookEvent("command", params.reason, target.canonicalKey, {
+          agentId,
+          sessionEntry: entry,
+          previousSessionEntry: entry,
+          commandSource: params.commandSource,
+          cfg,
+          storePath,
+          workspaceDir,
+        });
+        await triggerInternalHook(hookEvent);
+        params.assertCurrent?.();
+        params.assertAuthorizedInstance?.();
+        let permissionEntry = entry;
+        const assertPermissionAuthorized = () => {
+          const error = permissionAuthority.validate(
+            permissionEntry,
+            buildResetWorkspaceFields(permissionEntry, params).permissionMode,
+          );
+          if (error) {
+            throw new SessionMutationAuthorizationChangedError(error);
+          }
+        };
+        assertPermissionAuthorized();
+        // Destructive cleanup adopts only this existing generation. Finish its durable
+        // transition after caller closure; missing-row creation still needs live authority.
+        const assertCompletionAuthorized = hadExistingEntry
+          ? undefined
+          : () => {
+              params.assertCurrent?.();
+              params.assertAuthorizedInstance?.();
+            };
+        const runtimeCleanupError = await ensureSessionRuntimeCleanup({
+          cfg,
+          key: params.key,
+          target,
+          sessionId: entry?.sessionId,
+          sessionLifecycleRevision: resetLifecycleRevision,
+        });
+        if (runtimeCleanupError) {
+          return { ok: false, error: runtimeCleanupError };
+        }
+        const parentSessionKey = target.canonicalKey;
+        const parentAcpError = await closeAcpRuntimeForSession({
+          cfg,
+          sessionKey: parentSessionKey,
+          agentId: target.agentId,
+          fallbackSessionKeys: [canonicalKey, legacyKey, params.key],
+          reason: "session-reset",
+          deferResetState: true,
+          onDeferredResetState: (state) => {
+            deferredAcpResetState = state;
+          },
+        });
+        if (parentAcpError) {
+          return { ok: false, error: parentAcpError };
+        }
+        await runPluginHostCleanup({
+          cfg,
+          registry: resetPluginRegistry,
+          reason: "reset",
+          sessionKey: target.canonicalKey,
+          skipPersistentSessionState: true,
+        });
+        await closeChildAcpRuntimesForParent({
+          cfg,
+          parentKey: parentSessionKey,
+          parentAgentId: target.agentId,
+          reason: "session-reset",
+        });
+        if (entry?.sessionId) {
+          await resetSessionAgentHarnesses({
+            cfg,
+            target,
+            entry,
+            reason: "reset",
+          });
+        }
+        const beforeResetMessages = getGlobalHookRunner()?.hasHooks("before_reset")
+          ? await readGatewayBeforeResetPluginHookMessages({
+              agentId,
+              entry,
+              sessionId: entry?.sessionId,
+              sessionKey: target.canonicalKey,
+              storePath,
+            })
+          : undefined;
+
+        const {
+          prepareSubagentSessionCleanupRevocation,
+          SubagentSessionCleanupRevocationChangedError,
+        } = await import("../agents/subagents/registry/subagent-registry.js");
+        let validateCleanupRevocation: (() => void) | undefined;
+        let rejectedRevocation: unknown;
+        const commitGuard = () => {
+          assertCompletionAuthorized?.();
+          assertPermissionAuthorized();
+          try {
+            validateCleanupRevocation?.();
+          } catch (error) {
+            if (error instanceof SubagentSessionCleanupRevocationChangedError) {
+              rejectedRevocation = error;
+            }
+            throw error;
+          }
+        };
+        const withCurrentCleanupRevocation = async <T>(reset: () => Promise<T>): Promise<T> => {
+          for (let attempt = 0; ; attempt += 1) {
+            validateCleanupRevocation = undefined;
+            rejectedRevocation = undefined;
+            try {
+              return await reset();
+            } catch (error) {
+              // This exact guard runs before mutation; SQL and postcommit failures never replay.
+              if (
+                attempt >= 2 ||
+                error !== rejectedRevocation ||
+                !(error instanceof SubagentSessionCleanupRevocationChangedError)
+              ) {
+                throw error;
+              }
+            }
+          }
+        };
+        if (incognito) {
+          if (!entry) {
+            return invalidSessionRequest(`unknown session: ${params.key}`);
+          }
+          let beforeDeleteEmitted = false;
+          const deleted = await withCurrentCleanupRevocation(() =>
+            deleteIncognitoSessionForReset({
+              key: params.key,
+              agentId,
+              storePath,
+              target,
+              entry,
+              commitGuard,
+              beforeDelete: async () => {
+                if (!beforeDeleteEmitted) {
+                  beforeDeleteEmitted = true;
+                  await emitGatewayBeforeResetPluginHook({
+                    cfg,
+                    key: params.key,
+                    messages: beforeResetMessages,
+                    target,
+                    storePath,
+                    entry,
+                    reason: params.reason,
+                  });
+                }
+                if (memory) {
+                  validateCleanupRevocation = await prepareSubagentSessionCleanupRevocation(
+                    target.canonicalKey,
+                    agentId,
+                    assertCompletionAuthorized,
+                  );
+                  return;
+                }
+                await withSessionEntryReadOnlyInWorker(
+                  { agentId, storePath, sessionKey: target.canonicalKey },
+                  () => assertCompletionAuthorized?.(),
+                  async (read) => {
+                    if (!read.ok) {
+                      throw read.error;
+                    }
+                    if (
+                      read.value?.sessionId === entry.sessionId &&
+                      read.value.lifecycleRevision === resetLifecycleRevision
+                    ) {
+                      validateCleanupRevocation = await prepareSubagentSessionCleanupRevocation(
+                        target.canonicalKey,
+                        agentId,
+                        assertCompletionAuthorized,
+                      );
+                    }
+                  },
+                );
+              },
+            }),
+          );
+          if (!deleted.ok) {
+            return deleted;
+          }
+          await handleSessionStateSessionDeleted(target.canonicalKey, agentId);
+          const worktreePreserved = await removeSessionWorktree({
+            id: normalizeOptionalString(entry.worktree?.id),
+            sessionKey: target.canonicalKey,
+            reason: "session-reset",
+          });
+          notifyGatewaySessionReset(target.canonicalKey, target.agentId);
+          emitGatewaySessionEndPluginHook({
+            cfg,
+            sessionKey: target.canonicalKey,
+            sessionId: entry.sessionId,
+            storePath,
+            sessionFile: target.canonicalKey,
+            agentId: target.agentId,
+            reason: params.reason,
+            archivedTranscripts: [],
+            endedTranscript: { available: false, reason: "incognito-deleted" },
+          });
+          await emitSessionUnboundLifecycleEvent({
+            targetSessionKey: target.canonicalKey,
+            reason: "session-reset",
+          });
+          return {
+            ok: true,
+            key: target.canonicalKey,
+            agentId: target.agentId,
+            storePath,
+            incognitoDeleted: true,
+            deletedSessionId: deleted.value.deletedSessionId,
+            ...(worktreePreserved ? { worktreePreserved } : {}),
+          };
+        }
+
+        let createdNewEntry = false;
+        assertCompletionAuthorized?.();
+        let resetBoundaryAppended = false;
+        const resetBoundaryId = entry ? createSessionResetBoundaryId() : undefined;
+        let resetSkipped = false;
+        let creationAuthorizationError: ReturnType<typeof errorShape> | undefined;
+        let fastModeSelectionError: ReturnType<typeof missingScopeErrorShape> | undefined;
+        const postCommitActions: Array<() => void | Promise<void>> = [];
+        const lifecycleRequest: Parameters<typeof resetSessionEntryLifecycle>[0] = {
+          commitGuard,
+          creationOperation: params.creationOperation,
+          archivePreviousTranscript: false,
+          agentId: target.agentId,
+          resetBoundary: entry
+            ? {
+                boundaryId: resetBoundaryId!,
+                context: "clear",
+                reason: params.reason,
+                cwd: workspaceDir,
+              }
+            : undefined,
+          storePath,
+          target: {
+            canonicalKey: target.canonicalKey,
+            storeKeys: [
+              ...new Set(
+                [...target.storeKeys, canonicalKey, legacyKey, params.key].filter(
+                  (key): key is string => Boolean(key),
+                ),
+              ),
+            ],
+          },
+          buildNextEntry: async ({ currentEntry, primaryKey }) => {
+            assertCompletionAuthorized?.();
+            if (!currentEntry) {
+              creationAuthorizationError = authorizeResetCreation();
+              if (creationAuthorizationError) {
+                throw new Error(creationAuthorizationError.message);
+              }
+            }
+            createdNewEntry = currentEntry === undefined;
+            fastModeSelectionError = resolveFastModeSelectionError(currentEntry);
+            if (fastModeSelectionError) {
+              throw new Error(fastModeSelectionError.message);
+            }
+            if (currentEntry?.sessionId !== entry?.sessionId) {
+              if (currentEntry) {
+                resetSkipped = true;
+                return currentEntry;
+              }
+              params.assertCurrent?.();
+              throw new Error(`Session ${params.key} changed before reset boundary commit.`);
+            }
+            if (currentEntry && currentEntry.lifecycleRevision !== resetLifecycleRevision) {
+              // A newer owner already replaced or removed the session while cleanup
+              // targeted the old lifecycle. Preserve that newer state instead of resetting it.
+              resetSkipped = true;
+              return currentEntry;
+            }
+            permissionEntry = currentEntry;
+            assertPermissionAuthorized();
+            // Revoke only the selected session, after no-op generation checks and before reset commits.
+            validateCleanupRevocation = await prepareSubagentSessionCleanupRevocation(
+              target.canonicalKey,
+              agentId,
+              assertCompletionAuthorized,
+            );
+            resetBoundaryAppended = currentEntry !== undefined;
+            const resetPreservedSelection = resolveResetPreservedSelection({
+              entry: currentEntry,
+            });
+            const now = Date.now();
+            const nextSessionId = currentEntry?.sessionId ?? randomUUID();
+            const nextExecNode = params.execNode
+              ? params.execNode
+              : params.clearExecBinding
+                ? undefined
+                : currentEntry?.execNode;
+            const creationStamp = currentEntry
+              ? {
+                  ...preserveCreationStamp({}, currentEntry),
+                  projectId: currentEntry.projectId,
+                }
+              : params.creation
+                ? {
+                    ...buildSessionCreationStamp(params.creation),
+                    ...(resolveCreatorSandbox(cfg, params.creation) === "required"
+                      ? { sandbox: "required" as const }
+                      : {}),
+                  }
+                : {};
+            const nextEntry: InternalSessionEntry = {
+              sessionId: nextSessionId,
+              previousSessionId: currentEntry?.previousSessionId,
+              lifecycleRevision: randomUUID(),
+              updatedAt: now,
+              sessionStartedAt: now,
+              systemSent: false,
+              abortedLastRun: false,
+              contextWindow: currentEntry?.contextWindow,
+              thinkingLevel: currentEntry?.thinkingLevel,
+              fastMode: params.fastModeSelection?.value ?? currentEntry?.fastMode,
+              toolOverrides: currentEntry?.toolOverrides,
+              verboseLevel: currentEntry?.verboseLevel,
+              traceLevel: currentEntry?.traceLevel,
+              reasoningLevel: currentEntry?.reasoningLevel,
+              elevatedLevel: currentEntry?.elevatedLevel,
+              ttsAuto: currentEntry?.ttsAuto,
+              execHost: params.execNode
+                ? "node"
+                : params.clearExecBinding
+                  ? undefined
+                  : currentEntry?.execHost,
+              execNode: nextExecNode,
+              execCwd: params.execNode
+                ? params.execCwd
+                : params.clearExecBinding
+                  ? undefined
+                  : currentEntry?.execCwd,
+              ...(params.armSessionDiffBaselineCapture &&
+              !nextExecNode &&
+              !currentEntry?.deviceFolder
+                ? {
+                    sessionDiffBaselineCapture: createSessionDiffBaselineCaptureClaim(),
+                  }
+                : {}),
+              responseUsage: currentEntry?.responseUsage,
+              ...preserveResetSessionPresentation(currentEntry),
+              // Resets should keep the user's explicit selection, but clear any
+              // temporary fallback model that was pinned during the previous run.
+              ...resetPreservedSelection,
+              groupActivation: currentEntry?.groupActivation,
+              groupActivationNeedsSystemIntro: currentEntry?.groupActivationNeedsSystemIntro,
+              chatType: currentEntry?.chatType,
+              compactionCount: 0,
+              sendPolicy: currentEntry?.sendPolicy,
+              queueMode: currentEntry?.queueMode,
+              queueDebounceMs: currentEntry?.queueDebounceMs,
+              queueCap: currentEntry?.queueCap,
+              queueDrop: currentEntry?.queueDrop,
+              ...preserveSessionLineage(currentEntry),
+              completionOwnerSessionKey: currentEntry?.completionOwnerSessionKey,
+              ...buildResetWorkspaceFields(currentEntry, params, preparedLifecycle),
+              ...creationStamp,
+              delivery: currentEntry?.delivery,
+              pendingDeliveryNotice: currentEntry?.pendingDeliveryNotice,
+              groupId: currentEntry?.groupId,
+              subject: currentEntry?.subject,
+              groupChannel: currentEntry?.groupChannel,
+              space: currentEntry?.space,
+              pluginOwnerId: currentEntry?.pluginOwnerId ?? params.authorizedPluginId,
+              cliSessionBindings: currentEntry?.cliSessionBindings,
+              cliSessionIds: currentEntry?.cliSessionIds,
+              claudeCliSessionId: currentEntry?.claudeCliSessionId,
+              usageFamilyKey: currentEntry?.usageFamilyKey,
+              usageFamilySessionIds: currentEntry?.usageFamilySessionIds,
+              // Do not carry the cached skills catalog across /new. Long-lived channel
+              // sessions (Signal DMs/groups in particular) otherwise keep advertising a
+              // stale <available_skills> block even after reset/restart, because the
+              // skills snapshot version is runtime-local and may reset to 0.
+              inputTokens: 0,
+              outputTokens: 0,
+              totalTokens: 0,
+              totalTokensFresh: true,
+              totalTokensVersion: SESSION_TOTAL_TOKENS_VERSION,
+            };
+            applySessionPermissionSelection(
+              nextEntry,
+              nextEntry.permissionMode,
+              params.recordFullAccessConsent === true && params.permissionMode === "full",
+            );
+            // Drop CLI provider bindings so the next turn after reset starts a fresh
+            // CLI conversation on the provider side. Preserved only for spawned
+            // subagents (canonical `:subagent:` keys), where Tak Hoffman's
+            // regression fix intentionally protects CLI continuity for
+            // orchestration-driven resets. Non-subagent sessions that happen to set
+            // `parentSessionKey` (e.g. dashboard children) are not exempt.
+            if (resetBoundaryAppended && !isSubagentSessionKey(primaryKey)) {
+              clearAllCliSessions(nextEntry);
+            } else {
+              nextEntry.cliSessionBindings = rebindCliSessionReseedReceiptsForReset(
+                nextEntry.cliSessionBindings,
+                nextSessionId,
+              );
+            }
+            return nextEntry;
+          },
+          afterEntryMutation: async (mutation, committedSource) => {
+            if (resetSkipped) {
+              return;
+            }
+            lifecyclePreparationCommitted = true;
+            let committedAcpResetState: { sessionKey: string; meta: SessionAcpMeta } | undefined;
+            // Record completion before synchronous publications can fail after the row commits.
+            postCommitActions.push(
+              async () => {
+                if (committedAcpResetState && isResetLifecycleCurrent()) {
+                  await tryPrepareFreshManagerRuntimeSession({
+                    deps: { getRuntimeBackend: getAcpRuntimeBackend },
+                    cfg,
+                    meta: committedAcpResetState.meta,
+                    sessionKey: committedAcpResetState.sessionKey,
+                    agentId,
+                    logPrefix: "sessions.session-reset",
+                  });
+                }
+                await emitGatewayBeforeResetPluginHook({
+                  cfg,
+                  key: params.key,
+                  messages: beforeResetMessages,
+                  target,
+                  storePath,
+                  entry: mutation.previousEntry,
+                  reason: params.reason,
+                });
+              },
+              async () => {
+                const resetSessionKey = target.canonicalKey;
+                await handleSessionStateSessionReset(resetSessionKey);
+                notifyGatewaySessionReset(resetSessionKey, target.agentId);
+                emitGatewaySessionEndPluginHook({
+                  cfg,
+                  sessionKey: resetSessionKey,
+                  sessionId: mutation.previousSessionId,
+                  storePath,
+                  sessionFile: mutation.previousSessionFile,
+                  agentId: target.agentId,
+                  reason: params.reason,
+                  archivedTranscripts: [],
+                  nextSessionId: mutation.nextEntry.sessionId,
+                  endedTranscript: resetBoundaryId
+                    ? createResetBoundaryTranscriptSource(
+                        {
+                          agentId: target.agentId,
+                          sessionId: mutation.previousSessionId!,
+                          sessionKey: resetSessionKey,
+                          storePath,
+                        },
+                        resetBoundaryId,
+                      )
+                    : { available: false, reason: "unsupported-source" },
+                });
+                emitGatewaySessionStartPluginHook({
+                  sessionKey: resetSessionKey,
+                  sessionId: mutation.nextEntry.sessionId,
+                  resumedFrom: mutation.previousSessionId,
+                  storePath,
+                  sessionFile: resetSessionKey,
+                  agentId: target.agentId,
+                });
+              },
+            );
+            if (hadExistingEntry) {
+              postCommitActions.push(() =>
+                emitSessionUnboundLifecycleEvent({
+                  targetSessionKey: target.canonicalKey,
+                  reason: "session-reset",
+                }),
+              );
+            }
+            if (detachedWorktreeId) {
+              postCommitActions.push(() =>
+                finalizeDetachedSessionWorktree({
+                  id: detachedWorktreeId,
+                  env: worktreeEnv,
+                  context: worktreeContext,
+                }).catch(reportLifecycleCleanupError),
+              );
+            }
+            if (createdNewEntry) {
+              await recordSessionCreated(cfg, {
+                sessionKey: target.canonicalKey,
+                agentId,
+                entry: mutation.nextEntry,
+              });
+            }
+            if (deferredAcpResetState) {
+              const meta = buildPendingAcpMeta(deferredAcpResetState.meta, Date.now());
+              // Bind the captured ACP shell to the committed canonical entry, including
+              // fallback/legacy metadata. Never recreate a consumed alias.
+              await rebindDurableAcpSessionMetaAfterReset({
+                sessionKey: target.canonicalKey,
+                agentId,
+                context: committedSource,
+                entry: mutation.nextEntry,
+                meta,
+                assertCurrent: assertCompletionAuthorized,
+              });
+              committedAcpResetState = { sessionKey: target.canonicalKey, meta };
+            }
+            params.onCommitted?.({
+              key: target.canonicalKey,
+              sessionId: mutation.nextEntry.sessionId,
+            });
+          },
+        };
+        const resetLifecycle = (assertSourceCurrent?: () => void) =>
+          withCurrentCleanupRevocation(() =>
+            resetSessionEntryLifecycle({
+              ...lifecycleRequest,
+              commitGuard: () => {
+                commitGuard();
+                assertSourceCurrent?.();
+              },
+            }),
+          );
+        const lifecyclePromise = preparedLifecycle?.withCommit
+          ? preparedLifecycle.withCommit(resetLifecycle)
+          : resetLifecycle();
+        let lifecycle: Awaited<ReturnType<typeof resetSessionEntryLifecycle>>;
+        try {
+          lifecycle = await settleGatewaySessionLifecycleCommit(
+            lifecyclePromise,
+            postCommitActions,
+          );
+        } catch (error) {
+          if (fastModeSelectionError) {
+            return { ok: false, error: fastModeSelectionError };
+          }
+          if (creationAuthorizationError) {
+            return { ok: false, error: creationAuthorizationError };
+          }
+          throw error;
+        }
+        const next = lifecycle.nextEntry;
+        const selectedModel = resolveSessionModelRef(cfg, next, target.agentId);
+        const resolved = {
+          modelProvider: selectedModel?.provider,
+          model: selectedModel?.model,
+        };
+        // Runtime model identity is a response projection, not reset persistence. Keep the
+        // established RPC entry shape while the stored row retains selection intent only.
+        const responseEntry: SessionEntry = {
+          ...projectPublicSessionEntry(next),
+          modelProvider: resolved.modelProvider,
+          model: resolved.model,
+        };
+        return {
+          ok: true,
+          key: target.canonicalKey,
+          entry: responseEntry,
+          resolved,
+          agentId: target.agentId,
+          storePath,
+        };
+      },
+      finalize: async () => {
+        if (!lifecyclePreparationCommitted) {
+          await rollbackGatewaySessionPreparation({
+            prepared: preparedLifecycle,
+            onError: reportLifecycleCleanupError,
+          });
+        }
+      },
+    });
+  } catch (error) {
+    if (
+      error instanceof SessionMutationPreemptTimeoutError ||
+      error instanceof SessionResetCleanupError
+    ) {
+      return unavailableSessionRequest(
+        error instanceof SessionResetCleanupError
+          ? error.message
+          : `Session ${params.key} is still active; try again in a moment.`,
+      );
+    }
+    throw error;
+  }
 }

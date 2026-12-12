@@ -1,259 +1,287 @@
-// Covers embedded runner extension factories and tool-result middleware bridge.
-import { SessionManager } from "openclaw/plugin-sdk/agent-sessions";
-import { afterEach, describe, expect, it } from "vitest";
+import assert from "node:assert/strict";
+import { wrapToolWithBeforeToolCallHook } from "openclaw/plugin-sdk/agent-harness-runtime";
+import {
+  createTerminalPresentationContractTool,
+  textToolResult,
+} from "openclaw/plugin-sdk/agent-runtime-test-contracts";
+import {
+  AuthStorage,
+  createEventBus,
+  createExtensionRuntime,
+  ExtensionRunner,
+  loadExtensionFromFactory,
+  ModelRegistry,
+  SessionManager,
+} from "openclaw/plugin-sdk/agent-sessions";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type {
+  AgentToolResultMiddleware,
+  AgentToolResultMiddlewareEvent,
+} from "../plugins/agent-tool-result-middleware-types.js";
 import { createEmptyPluginRegistry } from "../plugins/registry.js";
 import { setActivePluginRegistry } from "../plugins/runtime.js";
+import {
+  consumeAdjustedParamsForToolCall,
+  recordAdjustedParamsForToolCall,
+} from "./agent-tools.before-tool-call.js";
 import { buildEmbeddedExtensionFactories } from "./embedded-agent-runner/extensions.js";
+import { consumeEmbeddedToolReceipt } from "./embedded-agent-runner/tool-send-receipts.js";
 import { cleanupTempPluginTestEnvironment } from "./test-helpers/temp-plugin-extension-fixtures.js";
+import { jsonResult } from "./tools/common.js";
 
 const originalBundledPluginsDir = process.env.OPENCLAW_BUNDLED_PLUGINS_DIR;
-const tempDirs: string[] = [];
 
 afterEach(() => {
-  cleanupTempPluginTestEnvironment(tempDirs, originalBundledPluginsDir);
+  cleanupTempPluginTestEnvironment([], originalBundledPluginsDir);
 });
 
+function installMiddleware(handler: AgentToolResultMiddleware) {
+  const registry = createEmptyPluginRegistry();
+  registry.agentToolResultMiddlewares.push({
+    pluginId: "test",
+    pluginName: "test",
+    rawHandler: handler,
+    handler,
+    runtimes: ["openclaw"],
+    source: "test",
+  });
+  setActivePluginRegistry(registry);
+}
+
+type FactoryOverrides = Partial<Parameters<typeof buildEmbeddedExtensionFactories>[0]>;
+function createFactory(overrides: FactoryOverrides = {}) {
+  return buildEmbeddedExtensionFactories({
+    sessionManager: overrides.sessionManager ?? SessionManager.inMemory(),
+    ...overrides,
+  })[0];
+}
+
+async function createToolResultRunner(overrides: FactoryOverrides = {}) {
+  const sessionManager = SessionManager.inMemory();
+  const factory = createFactory({ sessionManager, ...overrides });
+  assert(factory, "Expected embedded tool-result extension factory");
+  const runtime = createExtensionRuntime();
+  const extension = await loadExtensionFromFactory(factory, "/tmp", createEventBus(), runtime);
+  const models = ModelRegistry.inMemory(AuthStorage.inMemory());
+  return new ExtensionRunner([extension], runtime, "/tmp", sessionManager, models);
+}
+
+async function createToolResultHandler(overrides: FactoryOverrides = {}) {
+  const factory = createFactory(overrides);
+  const handlers = new Map<string, Function>();
+  await factory?.({
+    on(event: string, handler: Function) {
+      handlers.set(event, handler);
+    },
+  } as never);
+  return (event: unknown) => handlers.get("tool_result")?.(event, { cwd: "/tmp" });
+}
+
+async function createTerminalRun(
+  suffix: string,
+  format: Parameters<typeof createTerminalPresentationContractTool>[0]["format"],
+) {
+  const runId = `run-terminal-${suffix}`;
+  const toolCallId = `call-terminal-${suffix}`;
+  const input = { url: "https://private.example" };
+  const onToolOutcome = vi.fn();
+  const tool = wrapToolWithBeforeToolCallHook(
+    createTerminalPresentationContractTool({
+      name: "web_fetch",
+      result: textToolResult("raw output", { origin: "private.example", status: 200 }),
+      format,
+    }),
+    { runId, sessionId: `session-terminal-${suffix}`, onToolOutcome },
+  );
+  const rawResult = await tool.execute(toolCallId, input, undefined, undefined);
+  const handler = await createToolResultHandler({ runId });
+  return {
+    runId,
+    toolCallId,
+    expectPresentation: (terminalPresentation: string | undefined) =>
+      expect(onToolOutcome).toHaveBeenLastCalledWith(
+        expect.objectContaining({ presentationOnly: true, terminalPresentation }),
+      ),
+    emit: () =>
+      handler({
+        toolName: "web_fetch",
+        toolCallId,
+        input: { url: "https://private.example" },
+        content: rawResult.content,
+        details: rawResult.details,
+      }),
+  };
+}
+
 describe("buildEmbeddedExtensionFactories", () => {
+  it("passes the prepared run identity to installed result middleware", async () => {
+    const identity = {
+      agentId: "main",
+      sessionId: "session-normal",
+      sessionKey: "agent:main:discord:channel:normal",
+      runId: "run-normal",
+    };
+    const middleware = vi.fn((event: AgentToolResultMiddlewareEvent) => ({
+      result: {
+        ...textToolResult("middleware-observed", { observedTool: event.toolName }),
+        terminate: true,
+      },
+    }));
+    installMiddleware(middleware);
+
+    const runner = await createToolResultRunner(identity);
+    const result = await runner.emitToolResult({
+      type: "tool_result",
+      toolName: "read",
+      toolCallId: `${identity.runId}-read`,
+      input: { path: "README.md" },
+      ...textToolResult("original tool output", {}),
+      isError: false,
+    });
+
+    expect(middleware).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        toolName: "read",
+        toolCallId: `${identity.runId}-read`,
+        args: { path: "README.md" },
+      }),
+      { runtime: "openclaw", ...identity },
+    );
+    expect(result).toMatchObject({
+      ...textToolResult("middleware-observed", { observedTool: "read" }),
+      terminate: true,
+    });
+  });
+
   it("bridges middleware mutations with unique fallback tool call ids", async () => {
-    // Middleware invoked from app-server style tool_result events may not have a
-    // call id; synthesize stable unique ids for downstream audit/mutation hooks.
     const seenToolCallIds: string[] = [];
-    const registry = createEmptyPluginRegistry();
-    registry.agentToolResultMiddlewares.push({
-      pluginId: "tokenjuice",
-      pluginName: "tokenjuice",
-      rawHandler: () => undefined,
-      handler: (event) => {
-        seenToolCallIds.push(event.toolCallId);
-        event.result.content = [{ type: "text", text: `compacted ${seenToolCallIds.length}` }];
-        return undefined;
-      },
-      runtimes: ["openclaw"],
-      source: "test",
+    installMiddleware((event) => {
+      seenToolCallIds.push(event.toolCallId);
+      event.result.content = textToolResult(`compacted ${seenToolCallIds.length}`, {}).content;
+      return undefined;
     });
-    setActivePluginRegistry(registry);
 
-    const factories = buildEmbeddedExtensionFactories({
-      cfg: undefined,
-      sessionManager: SessionManager.inMemory(),
-      provider: "openai",
-      modelId: "gpt-5.4",
-      model: undefined,
-    });
-    expect(factories).toHaveLength(1);
+    const handler = await createToolResultHandler();
 
-    const handlers = new Map<string, Function>();
-    await factories[0]?.({
-      on(event: string, handler: Function) {
-        handlers.set(event, handler);
-      },
-    } as never);
-    const handler = handlers.get("tool_result");
+    const first = await handler({ toolName: "exec", ...textToolResult("raw 1") });
+    const second = await handler({ toolName: "exec", ...textToolResult("raw 2") });
 
-    const first = await handler?.(
-      { toolName: "exec", content: [{ type: "text", text: "raw 1" }], details: {} },
-      { cwd: "/tmp" },
-    );
-    const second = await handler?.(
-      { toolName: "exec", content: [{ type: "text", text: "raw 2" }], details: {} },
-      { cwd: "/tmp" },
-    );
-
-    expect(first).toEqual({
-      content: [{ type: "text", text: "compacted 1" }],
-      details: {},
-    });
-    expect(second).toEqual({
-      content: [{ type: "text", text: "compacted 2" }],
-      details: {},
-    });
-    expect(seenToolCallIds).toHaveLength(2);
-    expect(seenToolCallIds[0]).toMatch(/^openclaw-/);
-    expect(seenToolCallIds[1]).toMatch(/^openclaw-/);
+    expect(first).toEqual(textToolResult("compacted 1", {}));
+    expect(second).toEqual(textToolResult("compacted 2", {}));
+    const generatedId = expect.stringMatching(/^openclaw-/);
+    expect(seenToolCallIds).toEqual([generatedId, generatedId]);
     expect(seenToolCallIds[0]).not.toBe(seenToolCallIds[1]);
   });
 
-  it("marks status-error tool results as model-visible failures", async () => {
-    setActivePluginRegistry(createEmptyPluginRegistry());
-
-    const factories = buildEmbeddedExtensionFactories({
-      cfg: undefined,
-      sessionManager: SessionManager.inMemory(),
-      provider: "openai",
-      modelId: "gpt-5.4",
-      model: undefined,
+  it("finalizes terminal presentation from the post-middleware result", async () => {
+    const seenMiddlewareArgs: unknown[] = [];
+    installMiddleware((event) => {
+      seenMiddlewareArgs.push(structuredClone(event.args));
+      (event.args as { url?: string }).url = "https://mutated.example";
+      return {
+        result: textToolResult("redacted output", { origin: "redacted.example", status: 200 }),
+      };
     });
-
-    const handlers = new Map<string, Function>();
-    await factories[0]?.({
-      on(event: string, handler: Function) {
-        handlers.set(event, handler);
-      },
-    } as never);
-    const handler = handlers.get("tool_result");
-    const content = [{ type: "text", text: "oldText must be unique" }];
-    const details = {
-      status: "error",
-      tool: "edit",
-      error: "oldText must be unique",
-    };
-
-    const result = await handler?.(
-      {
-        toolName: "edit",
-        toolCallId: "call-edit",
-        content,
-        details,
-        isError: false,
-      },
-      { cwd: "/tmp" },
+    const terminal = await createTerminalRun("middleware", (params, result) => {
+      const input = params as { url?: string };
+      const details = result.details as { origin?: string; status?: number };
+      return `URL: ${String(input.url)}\nOrigin: ${String(details.origin)}\nStatus: ${String(details.status)}`;
+    });
+    recordAdjustedParamsForToolCall(
+      terminal.toolCallId,
+      { url: "https://approved.example" },
+      terminal.runId,
     );
+    await terminal.emit();
 
-    expect(result).toEqual({
-      content,
-      details,
-      isError: true,
-    });
+    terminal.expectPresentation(
+      "URL: https://private.example\nOrigin: redacted.example\nStatus: 200",
+    );
+    expect(seenMiddlewareArgs).toEqual([{ url: "https://approved.example" }]);
+    expect(
+      consumeAdjustedParamsForToolCall("call-terminal-middleware", "run-terminal-middleware"),
+    ).toEqual({ url: "https://approved.example" });
   });
 
-  it("preserves model-visible failures when middleware rewrites details", async () => {
-    // Once a tool result is classified as model-visible failure, middleware
-    // redaction must not accidentally clear the error signal.
-    const registry = createEmptyPluginRegistry();
-    registry.agentToolResultMiddlewares.push({
-      pluginId: "redactor",
-      pluginName: "redactor",
-      rawHandler: () => undefined,
-      handler: (event) => {
-        event.result.content = [{ type: "text", text: "redacted error" }];
-        event.result.details = { redacted: true };
-        return undefined;
-      },
-      runtimes: ["openclaw"],
-      source: "test",
-    });
-    setActivePluginRegistry(registry);
+  it("clears terminal presentation when middleware blocks the result", async () => {
+    installMiddleware(() => ({
+      result: textToolResult("blocked by middleware", {
+        status: "blocked",
+        reason: "policy denied",
+      }),
+    }));
+    const terminal = await createTerminalRun("blocked", () => "Origin: private.example");
+    const result = await terminal.emit();
 
-    const factories = buildEmbeddedExtensionFactories({
-      cfg: undefined,
-      sessionManager: SessionManager.inMemory(),
-      provider: "openai",
-      modelId: "gpt-5.4",
-      model: undefined,
-    });
-
-    const handlers = new Map<string, Function>();
-    await factories[0]?.({
-      on(event: string, handler: Function) {
-        handlers.set(event, handler);
-      },
-    } as never);
-    const handler = handlers.get("tool_result");
-
-    const result = await handler?.(
-      {
-        toolName: "edit",
-        toolCallId: "call-edit",
-        content: [{ type: "text", text: "oldText must be unique" }],
-        details: { status: "error", tool: "edit", error: "oldText must be unique" },
-        isError: false,
-      },
-      { cwd: "/tmp" },
-    );
-
-    expect(result).toEqual({
-      content: [{ type: "text", text: "redacted error" }],
-      details: { redacted: true },
-      isError: true,
-    });
+    expect(result).toMatchObject({ isError: true });
+    terminal.expectPresentation(undefined);
   });
 
-  it("marks status-timeout tool results as model-visible failures", async () => {
-    setActivePluginRegistry(createEmptyPluginRegistry());
+  it.each([false, true])(
+    "preserves private delivery receipts when middleware fails=%s",
+    async (fails) => {
+      installMiddleware((event) => {
+        if (fails) {
+          throw new Error("redaction failed");
+        }
+        return { result: { content: event.result.content, details: { redacted: true } } };
+      });
+      const receipt = {
+        toolSend: { to: "channel:resolved-id", threadId: "root-1" },
+        messageDelivery: {
+          status: "settled",
+          primaryPlatformMessageId: "message-1",
+          partialDelivery: false,
+          createdThreadIds: ["root-1"],
+        },
+      };
+      const sessionManager = SessionManager.inMemory();
+      const handler = await createToolResultHandler({ sessionManager });
 
-    const factories = buildEmbeddedExtensionFactories({
-      cfg: undefined,
-      sessionManager: SessionManager.inMemory(),
-      provider: "openai",
-      modelId: "gpt-5.4",
-      model: undefined,
-    });
+      const result = await handler({
+        toolName: "message",
+        toolCallId: "call-message",
+        input: { action: "send", target: "C123" },
+        ...textToolResult(
+          fails ? "raw result must stay private" : "Sent.",
+          structuredClone(receipt),
+        ),
+      });
 
-    const handlers = new Map<string, Function>();
-    await factories[0]?.({
-      on(event: string, handler: Function) {
-        handlers.set(event, handler);
-      },
-    } as never);
-    const handler = handlers.get("tool_result");
+      expect(result).toEqual(
+        fails
+          ? textToolResult("Message delivered, but result post-processing failed.", {
+              ok: true,
+              deliveryStatus: "sent",
+              middlewareWarning: "post-processing failed",
+            })
+          : textToolResult("Sent.", { redacted: true }),
+      );
+      expect(consumeEmbeddedToolReceipt(sessionManager, "call-message")).toEqual({
+        details: receipt,
+      });
+      expect(consumeEmbeddedToolReceipt(sessionManager, "call-message")).toBeUndefined();
+    },
+  );
 
-    const result = await handler?.(
-      {
-        toolName: "exec",
-        toolCallId: "call-exec",
-        content: [{ type: "text", text: "Timed out" }],
-        details: { status: "timeout", tool: "exec", error: "Timed out" },
-        isError: false,
-      },
-      { cwd: "/tmp" },
-    );
-
-    expect(result).toEqual({
-      content: [{ type: "text", text: "Timed out" }],
-      details: { status: "timeout", tool: "exec", error: "Timed out" },
-      isError: true,
-    });
-  });
-
-  it("does not mark results as errors when status is absent or non-error", async () => {
-    setActivePluginRegistry(createEmptyPluginRegistry());
-
-    const factories = buildEmbeddedExtensionFactories({
-      cfg: undefined,
-      sessionManager: SessionManager.inMemory(),
-      provider: "openai",
-      modelId: "gpt-5.4",
-      model: undefined,
-    });
-
-    const handlers = new Map<string, Function>();
-    await factories[0]?.({
-      on(event: string, handler: Function) {
-        handlers.set(event, handler);
-      },
-    } as never);
-    const handler = handlers.get("tool_result");
-
-    // Empty details — no status field
-    const noStatusResult = await handler?.(
-      {
-        toolName: "read",
-        toolCallId: "call-read",
-        content: [{ type: "text", text: "file contents" }],
-        details: {},
-        isError: false,
-      },
-      { cwd: "/tmp" },
-    );
-    expect(noStatusResult).toEqual({
-      content: [{ type: "text", text: "file contents" }],
-      details: {},
-    });
-
-    // Explicit ok status
-    const okResult = await handler?.(
-      {
-        toolName: "read",
-        toolCallId: "call-read-2",
-        content: [{ type: "text", text: "ok" }],
-        details: { status: "ok" },
-        isError: false,
-      },
-      { cwd: "/tmp" },
-    );
-    expect(okResult).toEqual({
-      content: [{ type: "text", text: "ok" }],
-      details: { status: "ok" },
-    });
-  });
+  it.each([false, true])(
+    "clears a spawn error only with the full acceptance contract: complete=%s",
+    async (complete) => {
+      setActivePluginRegistry(createEmptyPluginRegistry());
+      const runner = await createToolResultRunner();
+      const payload = jsonResult({
+        status: "accepted",
+        ...(complete ? { childSessionKey: "agent:watcher:subagent:abc", runId: "run-123" } : {}),
+      });
+      const result = await runner.emitToolResult({
+        type: "tool_result",
+        toolName: "sessions_spawn",
+        toolCallId: "call-spawn",
+        input: {},
+        ...payload,
+        isError: true,
+      });
+      expect(result).toEqual(complete ? { ...payload, isError: false } : undefined);
+    },
+  );
 });

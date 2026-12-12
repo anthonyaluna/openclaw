@@ -4,13 +4,26 @@
  * transport against the configured provider.
  */
 import http from "node:http";
+import { streamAnthropic } from "@openclaw/ai/internal/anthropic";
+import { createAnthropicMessagesTransportStreamFn } from "@openclaw/ai/transports";
 import type { Model } from "openclaw/plugin-sdk/llm";
 import { describe, expect, it } from "vitest";
-import { createAnthropicMessagesTransportStreamFn } from "./anthropic-transport-stream.js";
+import { isTruthyEnvValue } from "../infra/env.js";
 import { isLiveTestEnabled } from "./live-test-helpers.js";
+import { shouldSkipLiveProviderDrift } from "./live-test-provider-drift.js";
+import { isLiveBillingDrift } from "./live-test-provider-drift.test-support.js";
+import { makeProviderModelFixture } from "./test-helpers/provider-model-fixture.js";
 
 const LIVE = isLiveTestEnabled(["ANTHROPIC_TRANSPORT_LIVE_TEST"]);
 const describeLive = LIVE ? describe : describe.skip;
+const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY?.trim() ?? "";
+if (isTruthyEnvValue(process.env.ANTHROPIC_LIVE_TEST) && !ANTHROPIC_KEY) {
+  throw new Error("ANTHROPIC_LIVE_TEST=1 requires ANTHROPIC_API_KEY");
+}
+const PROVIDER_LIVE = isLiveTestEnabled(["ANTHROPIC_LIVE_TEST"]) && Boolean(ANTHROPIC_KEY);
+const describeProviderLive = PROVIDER_LIVE ? describe : describe.skip;
+const OPUS_TUPLE_LIVE = isLiveTestEnabled(["ANTHROPIC_LIVE_TEST"]) && Boolean(ANTHROPIC_KEY);
+const describeOpusTupleLive = OPUS_TUPLE_LIVE ? describe : describe.skip;
 
 type AnthropicMessagesModel = Model<"anthropic-messages">;
 type AnthropicStreamFn = ReturnType<typeof createAnthropicMessagesTransportStreamFn>;
@@ -61,6 +74,23 @@ async function readRequestBody(request: http.IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+function classifyProviderError(errorMessage: string | undefined): string {
+  if (!errorMessage) {
+    return "none";
+  }
+  return (
+    shouldSkipLiveProviderDrift({
+      allowAuth: true,
+      allowBilling: true,
+      allowModelNotFound: true,
+      allowProviderUnavailable: true,
+      allowRateLimit: true,
+      allowTimeout: true,
+      error: errorMessage,
+    })?.reason ?? "unclassified"
+  );
+}
+
 describeLive("anthropic transport stream live", () => {
   it("cancels an in-flight SSE body read over a real HTTP stream", async () => {
     const controller = new AbortController();
@@ -89,18 +119,16 @@ describeLive("anthropic transport stream live", () => {
 
     const port = await waitForServerListening(server);
     try {
-      const model: AnthropicMessagesModel = {
+      const model: AnthropicMessagesModel = makeProviderModelFixture({
         id: "claude-sonnet-4-6",
         name: "Claude Sonnet 4.6",
         api: "anthropic-messages",
         provider: "anthropic",
         baseUrl: `http://127.0.0.1:${port}/v1`,
         reasoning: true,
-        input: ["text"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         contextWindow: 200000,
         maxTokens: 8192,
-      };
+      });
       const streamFn = createAnthropicMessagesTransportStreamFn();
       const stream = await Promise.resolve(
         streamFn(
@@ -143,4 +171,156 @@ describeLive("anthropic transport stream live", () => {
       await closeServer(server);
     }
   }, 10_000);
+});
+
+describeOpusTupleLive("anthropic Opus tuple schema provider live", () => {
+  it("accepts a draft-07 tuple tool after Anthropic projection", async ({ skip }) => {
+    const model: AnthropicMessagesModel = makeProviderModelFixture({
+      id: "claude-opus-4-8",
+      name: "Claude Opus 4.8",
+      api: "anthropic-messages",
+      provider: "anthropic",
+      baseUrl: "https://api.anthropic.com",
+      reasoning: false,
+      contextWindow: 200_000,
+      maxTokens: 512,
+    });
+    const streamFn = createAnthropicMessagesTransportStreamFn();
+    const stream = await Promise.resolve(
+      streamFn(
+        model,
+        {
+          messages: [{ role: "user", content: "Call tuple_probe with range [1, 2]." }],
+          tools: [
+            {
+              name: "tuple_probe",
+              description: "Return a pair of integers.",
+              parameters: {
+                type: "object",
+                properties: {
+                  range: {
+                    type: "array",
+                    items: [{ type: "integer" }, { type: "integer" }],
+                    additionalItems: false,
+                  },
+                },
+                required: ["range"],
+              },
+            },
+          ],
+        } as unknown as AnthropicStreamContext,
+        {
+          apiKey: ANTHROPIC_KEY,
+          maxTokens: 128,
+          toolChoice: { type: "tool", name: "tuple_probe" },
+        } as AnthropicStreamOptions,
+      ),
+    );
+
+    const result = await stream.result();
+    if (result.stopReason === "error" && isLiveBillingDrift(result.errorMessage ?? "")) {
+      skip("Anthropic billing drift");
+    }
+    const toolCall = result.content.find(
+      (block) => block.type === "toolCall" && block.name === "tuple_probe",
+    );
+
+    expect(
+      result.stopReason,
+      `tuple tool projection failed; errorClass=${classifyProviderError(result.errorMessage)}`,
+    ).toBe("toolUse");
+    expect(toolCall).toMatchObject({
+      type: "toolCall",
+      name: "tuple_probe",
+      arguments: { range: [1, 2] },
+    });
+  }, 45_000);
+});
+
+describeProviderLive("anthropic transport stream provider live", () => {
+  it.for([
+    {
+      name: "keeps a healthy forced tool when a sibling descriptor is unreadable",
+      sdk: false,
+      value: "LIVE_OK",
+      errorPrefix: "forced",
+    },
+    {
+      name: "keeps a healthy forced tool through the Anthropic SDK provider",
+      sdk: true,
+      value: "SDK_OK",
+      errorPrefix: "SDK forced",
+    },
+  ])("$name", { timeout: 45_000 }, async ({ sdk, value, errorPrefix }, { skip }) => {
+    const modelId = process.env.OPENCLAW_LIVE_ANTHROPIC_TOOL_MODEL || "claude-haiku-4-5-20251001";
+    const model: AnthropicMessagesModel = makeProviderModelFixture({
+      id: modelId,
+      name: modelId,
+      api: "anthropic-messages",
+      provider: "anthropic",
+      baseUrl: "https://api.anthropic.com",
+      reasoning: false,
+      contextWindow: 200_000,
+      maxTokens: 512,
+    });
+    const context = {
+      messages: [
+        {
+          role: "user",
+          content: `Call healthy_probe with value ${value}.`,
+          ...(sdk ? { timestamp: Date.now() } : {}),
+        },
+      ],
+      tools: [
+        {
+          name: "unreadable_probe",
+          description: "Unreadable probe",
+          get parameters() {
+            throw new Error("live unreadable parameters getter");
+          },
+        },
+        {
+          name: "healthy_probe",
+          description: "Return the requested probe value.",
+          parameters: {
+            type: "object",
+            properties: { value: { type: "string" } },
+            required: ["value"],
+          },
+        },
+      ],
+    };
+    const options = {
+      apiKey: ANTHROPIC_KEY,
+      maxTokens: 128,
+      toolChoice: { type: "tool", name: "healthy_probe" },
+    } as AnthropicStreamOptions;
+    const stream = sdk
+      ? streamAnthropic(model, context as unknown as Parameters<typeof streamAnthropic>[1], options)
+      : await Promise.resolve(
+          createAnthropicMessagesTransportStreamFn()(
+            model,
+            context as unknown as AnthropicStreamContext,
+            options,
+          ),
+        );
+
+    const result = await stream.result();
+    if (result.stopReason === "error" && isLiveBillingDrift(result.errorMessage ?? "")) {
+      skip("Anthropic billing drift");
+    }
+    const toolCall = result.content.find(
+      (block) => block.type === "toolCall" && block.name === "healthy_probe",
+    );
+
+    expect(
+      result.stopReason,
+      `${errorPrefix} tool projection failed; errorClass=${classifyProviderError(result.errorMessage)}`,
+    ).toBe("toolUse");
+    expect(toolCall).toMatchObject({
+      type: "toolCall",
+      name: "healthy_probe",
+      arguments: { value },
+    });
+  });
 });
